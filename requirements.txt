@@ -1,0 +1,15 @@
+fastapi
+uvicorn
+groq
+chromadb
+sentence-transformers
+networkx
+python-dotenv
+PyMuPDF
+spacy
+langchain
+langchain-groq
+pydantic
+python-multipart
+reportlab
+rapidfuzz
