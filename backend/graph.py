@@ -7,6 +7,17 @@ import chromadb
 import networkx as nx
 from sentence_transformers import SentenceTransformer
 
+from backend.entity_resolver import resolve_entity
+
+RELATION_TYPE_BY_LABEL = {
+    "ORG": "MENTIONS_ORG",
+    "PERSON": "MENTIONS_PERSON",
+    "PRODUCT": "MENTIONS_PRODUCT",
+    "MONEY": "MENTIONS_MONEY",
+    "DATE": "MENTIONS_DATE",
+    "GPE": "MENTIONS_LOCATION",
+}
+
 
 class FinancialGraph:
     def __init__(self):
@@ -46,18 +57,32 @@ class FinancialGraph:
 
             self.G.add_edge(filing_id, cid, rel="CONTAINS")
 
+        existing_orgs = [
+            data.get("text")
+            for node, data in self.G.nodes(data=True)
+            if data.get("type") == "entity" and data.get("label") == "ORG"
+        ]
+
         for ent in parsed["entities"]:
-            eid = f"{ent['label']}_{ent['text'][:50]}"
+            eid = resolve_entity(ent["text"], ent["label"], existing_orgs)
+            rel_type = RELATION_TYPE_BY_LABEL.get(ent["label"], "MENTIONS")
 
             if not self.G.has_node(eid):
                 self.G.add_node(
                     eid,
                     type="entity",
                     label=ent["label"],
-                    text=ent["text"]
+                    text=ent["text"],
+                    canonical_id=eid
                 )
 
-            self.G.add_edge(company, eid, rel="MENTIONS")
+            if not self.G.has_edge(company, eid):
+                self.G.add_edge(company, eid, rel=rel_type)
+            else:
+                # update the edge label if a more specific relationship exists
+                existing_rel = self.G.edges[company, eid].get("rel")
+                if existing_rel == "MENTIONS" and rel_type != "MENTIONS":
+                    self.G.edges[company, eid]["rel"] = rel_type
 
         # ===== ChromaDB indexing =====
         texts = [c["text"] for c in parsed["chunks"]]

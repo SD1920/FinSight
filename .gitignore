@@ -36,6 +36,8 @@ htmlcov/
 
 # Local data files
 Datasets/
+data/graph.json
+data/uploads/
 
 # Optional: database and machine learning artifacts
 *.sqlite3
