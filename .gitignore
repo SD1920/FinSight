@@ -1,48 +1,5 @@
-# Byte-compiled / optimized / DLL files
 __pycache__/
-*.py[cod]
-*$py.class
-
-# Distribution / packaging
-build/
-dist/
-*.egg-info/
-.eggs/
-*.egg
-
-# Virtual environments
-venv/
+*.pyc
 .env
-.env.*
-.venv/
-ENV/
-env/
-
-# Editor and OS files
-.vscode/
-.idea/
-*.swp
-*.swo
-.DS_Store
-Thumbs.db
-
-# Python cache and tooling
-.mypy_cache/
-.pytest_cache/
-.coverage
-.coverage.*
-htmlcov/
-.tox/
-
-# Local data files
-Datasets/
-data/graph.json
-data/uploads/
-
-# Optional: database and machine learning artifacts
-*.sqlite3
-*.db
-*.log
-
-# Chroma local storage
-data/chroma/
+venv/
+data/
