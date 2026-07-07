@@ -1,0 +1,12 @@
+{
+  "extraction": {
+    "top_correct": 4,
+    "in_alternatives": 2,
+    "total": 6
+  },
+  "token_reduction_pct": 80.4,
+  "direct_lookup": {
+    "hits": 5,
+    "total": 5
+  }
+}

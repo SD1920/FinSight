@@ -40,14 +40,20 @@ RUPEE_LOOKALIKES = ["`", "₨", "Rs.", "Rs"]
 
 def normalize_currency_symbols(text: str) -> str:
     """Replace known rupee-glyph substitutes with canonical ₹ so the
-    Indian-format regex actually matches against real PDF text."""
+    Indian-format regex actually matches against real PDF text.
+
+    LENGTH-PRESERVING on purpose: multi-char symbols ("Rs.") are replaced
+    by ₹ padded with spaces to the same width, so every char position in
+    the normalized text maps 1:1 to the original — required for the
+    char_pos → PDF-page provenance mapping in parser.py. The regexes that
+    consume the ₹ all allow whitespace after it, so the padding is inert."""
     normalized = text
     for symbol in RUPEE_LOOKALIKES:
         # word-boundary-ish replace: only swap when followed by digits/space+digit,
         # to avoid mangling unrelated backticks/text that happen to appear
         normalized = re.sub(
             re.escape(symbol) + r"(?=\s?\d)",
-            "₹",
+            "₹" + " " * (len(symbol) - 1),
             normalized
         )
     return normalized
@@ -270,6 +276,24 @@ def score_confidence(context: str, has_explicit_unit: bool, was_space_grouped: b
     return "medium"
 
 
+def keyword_distance(context: str, keywords: list) -> int:
+    """Chars between the END of the nearest keyword occurrence and the
+    number (context ends where the number starts). On dense highlight
+    pages ('Total Deposits ₹X crore − Total Advances ₹Y crore − …') every
+    number has SEVERAL labels in its backward window — the right one is
+    the label nearest to the number, so distance is the tie-breaker that
+    picks the value actually belonging to this metric."""
+    ctx = context.lower()
+    best = None
+    for kw in keywords:
+        idx = ctx.rfind(kw.lower())
+        if idx != -1:
+            d = len(ctx) - (idx + len(kw))
+            if best is None or d < best:
+                best = d
+    return best if best is not None else 1_000_000
+
+
 def demote_confidence(confidence: str) -> str:
     """Drop a confidence label by one level. Used when a candidate's
     surrounding section doesn't belong to the target company (e.g. a
@@ -388,7 +412,9 @@ def find_metric_candidates(
             "context": context.strip(),
             "confidence": confidence,
             "source": "regex",
-            "currency": "INR"  # this pattern only matches after an explicit ₹ symbol
+            "currency": "INR",  # this pattern only matches after an explicit ₹ symbol
+            "char_pos": char_pos,
+            "kw_distance": keyword_distance(context, keywords)
         })
 
     # ── approach 1b: garbled-symbol fallback (font-encoding artifacts) ──
@@ -460,7 +486,9 @@ def find_metric_candidates(
             "context": context.strip(),
             "confidence": confidence,
             "source": "regex_garbled_symbol",
-            "currency": "INR"  # this pattern requires crore/lakh confirmation by construction
+            "currency": "INR",  # this pattern requires crore/lakh confirmation by construction
+            "char_pos": char_pos,
+            "kw_distance": keyword_distance(context, keywords)
         })
 
     # ── approach 2: spaCy MONEY entities fallback (western $/£ formats) ──
@@ -507,11 +535,24 @@ def find_metric_candidates(
                 "context": context.strip(),
                 "confidence": confidence,
                 "source": "spacy",
-                "currency": currency
+                "currency": currency,
+                "char_pos": char_pos,
+                "kw_distance": keyword_distance(context, keywords)
             })
 
     confidence_rank = {"high": 0, "medium": 1, "low": 2}
-    candidates.sort(key=lambda c: confidence_rank.get(c["confidence"], 3))
+    # Ranking: a keyword sitting DIRECTLY before the number (<=25 chars,
+    # i.e. "Total Deposits ₹27,14,714.9 crore") is stronger evidence that
+    # the number belongs to THIS metric than any generic context marker —
+    # on dense highlight pages the confidence markers ("total income",
+    # "net sales") boost neighbouring items' numbers, so confidence alone
+    # picked wrong values (measured 0/6 top-candidate on a real filing).
+    # Within the same proximity bucket, confidence then distance decide.
+    candidates.sort(key=lambda c: (
+        0 if c.get("kw_distance", 1_000_000) <= 25 else 1,
+        confidence_rank.get(c["confidence"], 3),
+        c.get("kw_distance", 1_000_000)
+    ))
 
     return candidates
 
@@ -570,26 +611,53 @@ def find_metric_in_text(
         "value": top["value"],
         "confidence": top["confidence"],
         "currency": top.get("currency", "USD"),
+        "char_pos": top.get("char_pos"),
         "alternatives": alternatives,
         "needs_clarification": needs_clarification
     }
 
 
 def find_ratio_in_text(text: str, keywords: list) -> float | None:
-    """Find percentage/ratio values near keywords."""
-    text_lower = text[:100000].lower()
+    """Find percentage/ratio values near keywords. Scans the same range
+    as the money pass — the old 100k-char cap silently missed ratios
+    stated in highlight pages past that point (confirmed on a real
+    filing: the correct capital-adequacy figure sat at ~char 130k while
+    an unrelated early '%' matched instead)."""
+    text_lower = text[:600_000].lower()
+    votes = []
     for kw in keywords:
-        idx = text_lower.find(kw.lower())
-        if idx == -1:
-            continue
-        snippet = text_lower[idx:idx + 200]
-        match = re.search(r"(\d+\.?\d*)\s*%", snippet)
-        if match:
-            try:
-                return float(match.group(1))
-            except ValueError:
-                continue
-    return None
+        # word-boundary match over ALL occurrences: substring find() let
+        # short keywords hit inside other words ("car" matched "card" and
+        # returned a random early percentage on a real filing), and the
+        # first occurrence of a keyword often has no % nearby at all
+        pattern = r"\b" + re.escape(kw.lower()) + r"\b"
+        for m in list(re.finditer(pattern, text_lower))[:20]:
+            snippet = text_lower[m.start():m.start() + 200]
+            # Indian filings state ratios as "19.6%" AND "19.6 per cent" —
+            # counting both lets the repeated true value outvote a one-off
+            # layout-scrambled pairing
+            pct = re.search(r"(\d+\.?\d*)\s*(?:%|per\s?cent\b|percent\b)", snippet)
+            if pct:
+                try:
+                    votes.append(float(pct.group(1)))
+                except ValueError:
+                    continue
+        if votes:
+            break  # keywords are ordered most-specific first; don't dilute
+
+    if not votes:
+        return None
+
+    # Majority vote across occurrences: filings state their headline
+    # ratios several times, while a layout-scrambled infographic page
+    # (real case: 'capital adequacy ratio' immediately followed by the
+    # return-on-assets figure after PDF text extraction) produces a
+    # one-off wrong pairing. The repeated value is the trustworthy one;
+    # ties fall back to first-seen order.
+    counts = {}
+    for v in votes:
+        counts[v] = counts.get(v, 0) + 1
+    return max(votes, key=lambda v: (counts[v], -votes.index(v)))
 
 
 # ── sector-specific extractors ────────────────────────────────

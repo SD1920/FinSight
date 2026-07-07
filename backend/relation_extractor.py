@@ -1,12 +1,20 @@
 # backend/relation_extractor.py
 import json
+import os
 import re
 
 import requests
+from dotenv import load_dotenv
 
-OLLAMA_URL = "http://localhost:11434/api/generate"
-OLLAMA_MODEL = "mistral:7b-instruct-q4_K_M"
-OLLAMA_TIMEOUT = 15  # seconds, per call
+load_dotenv()
+
+# same env vars as backend/llm.py so one setting controls every local call
+# (the old hardcoded mistral:7b default silently 404'd on machines that
+# never pulled that exact model — the fallback looked enabled but never ran)
+_OLLAMA_BASE = os.getenv("OLLAMA_URL", "http://localhost:11434")
+OLLAMA_URL = f"{_OLLAMA_BASE}/api/generate"
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:1.5b")
+OLLAMA_TIMEOUT = 60  # seconds per call — CPU inference, not GPU
 
 # ===== Pattern-based extraction (runs first, free, instant) =====
 # Each pattern: (regex, rel_type). {A} and {B} are org mention placeholders
@@ -133,7 +141,7 @@ VALID_LLM_RELATIONS = {
 
 def _ollama_available() -> bool:
     try:
-        r = requests.get("http://localhost:11434/api/tags", timeout=2)
+        r = requests.get(f"{_OLLAMA_BASE}/api/tags", timeout=2)
         return r.status_code == 200
     except requests.RequestException:
         return False
@@ -149,21 +157,30 @@ def extract_llm(chunk_text: str, org_a: str, org_b: str) -> dict | None:
         org_b=org_b
     )
 
+    payload = {
+        "model": OLLAMA_MODEL,
+        "prompt": prompt,
+        "stream": False,
+        "options": {
+            "temperature": 0,
+            "num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "4096"))
+        }
+    }
+    # suppress chain-of-thought for thinking models (mirrors backend/llm.py)
+    if OLLAMA_MODEL.split(":")[0] in ("qwen3", "deepseek-r1"):
+        payload["think"] = False
+
     try:
         resp = requests.post(
             OLLAMA_URL,
-            json={
-                "model": OLLAMA_MODEL,
-                "prompt": prompt,
-                "stream": False,
-                "options": {"temperature": 0}
-            },
+            json=payload,
             timeout=OLLAMA_TIMEOUT
         )
         resp.raise_for_status()
         raw = resp.json().get("response", "").strip()
 
-        # strip markdown fences if the model adds them anyway
+        # strip thinking blocks and markdown fences if the model adds them anyway
+        raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
         raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.MULTILINE).strip()
 
         parsed = json.loads(raw)

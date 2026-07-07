@@ -2,6 +2,7 @@
 import sys
 sys.path.insert(0, ".")
 
+import os
 import time
 import shutil
 from pathlib import Path
@@ -16,6 +17,7 @@ from backend.llm import ask, generate_report, compare_companies as llm_compare
 from backend.red_flags import evaluate_red_flags, get_value
 from backend.recommendations import evaluate_recommendation
 from backend.entity_resolver import format_money
+from backend.verifier import verify_answer
 
 app = FastAPI(title="FinSight API")
 
@@ -126,7 +128,14 @@ async def upload_document(
             detail=str(e)
         )
 
-    fg.add_document(parsed)
+    # Relation extraction's LLM fallback fires one local-model call per
+    # ambiguous org pair — on a 300-page filing that's hours of CPU.
+    # Pattern-based relations always run; the LLM pass is opt-in.
+    use_llm_relations = os.getenv(
+        "RELATION_LLM_FALLBACK", "false"
+    ).strip().lower() == "true"
+
+    fg.add_document(parsed, use_llm_fallback=use_llm_relations)
     fg.save(GRAPH_PATH)
 
     metrics_summary = {}
@@ -230,17 +239,38 @@ def query(req: QueryRequest):
                 + "\n\n"
             )
 
-    context = metrics_context + "\n\n".join(chunks)
+    context = metrics_context + "\n\n".join(c["text"] for c in chunks)
 
     answer = ask(
         req.question,
         context
     )
 
+    # every number in the generated answer must be traceable to the
+    # source material; unverified numbers are flagged, not hidden
+    all_metrics_flat = {}
+    if req.company:
+        for _year, m in fg.get_company_metrics(req.company).items():
+            for k, v in m.items():
+                all_metrics_flat[f"{_year}_{k}"] = v
+
+    verification = verify_answer(answer, context, all_metrics_flat)
+
+    citations = [
+        {
+            "company": c.get("company"),
+            "year": c.get("year"),
+            "page": c.get("page")
+        }
+        for c in chunks
+    ]
+
     return {
         "answer": answer,
         "latency": round(time.time() - t0, 2),
-        "chunks_used": len(chunks)
+        "chunks_used": len(chunks),
+        "citations": citations,
+        "verification": verification
     }
 
 
@@ -275,7 +305,7 @@ def get_report(company: str, year: str):
         company
     )
 
-    context = "\n\n".join(chunks)
+    context = "\n\n".join(c["text"] for c in chunks)
 
     report = generate_report(
         company,
@@ -284,12 +314,25 @@ def get_report(company: str, year: str):
         context
     )
 
+    verification = verify_answer(report, context, year_metrics)
+
+    citations = [
+        {
+            "company": c.get("company"),
+            "year": c.get("year"),
+            "page": c.get("page")
+        }
+        for c in chunks
+    ]
+
     return {
         "company": company,
         "year": year,
         "metrics": year_metrics,
         "report": report,
-        "latency": round(time.time() - t0, 2)
+        "latency": round(time.time() - t0, 2),
+        "citations": citations,
+        "verification": verification
     }
 
 

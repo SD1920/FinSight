@@ -1,9 +1,48 @@
 import { useState, useRef, useEffect } from 'react';
-import { Send } from 'lucide-react';
+import { Send, ShieldCheck, ShieldAlert, Zap, FileText } from 'lucide-react';
 import { queryFiling } from '../api/client';
-import type { QueryResponse, Confidence } from '../types/api';
+import type { QueryResponse, Confidence, Verification, Citation } from '../types/api';
 import { ConfidenceBadge } from '../components/ui/ConfidenceBadge';
 import { Alert } from '../components/ui/Alert';
+
+function VerificationBadge({ verification }: { verification: Verification }) {
+  if (verification.checked === 0) return null;
+  return verification.all_verified ? (
+    <span
+      className="confidence-badge confidence-badge--high confidence-badge--sm"
+      title={verification.note}
+    >
+      <ShieldCheck size={12} /> {verification.checked}/{verification.checked} numbers verified
+    </span>
+  ) : (
+    <span
+      className="confidence-badge confidence-badge--low confidence-badge--sm"
+      title={verification.note}
+    >
+      <ShieldAlert size={12} /> {verification.unverified.length} unverified number
+      {verification.unverified.length > 1 ? 's' : ''}:{' '}
+      {verification.unverified.map((u) => u.raw).join(', ')}
+    </span>
+  );
+}
+
+function CitationsLine({ citations }: { citations: Citation[] }) {
+  const pages = citations
+    .filter((c) => c.page)
+    .map((c) => `p.${c.page}`);
+  if (pages.length === 0) return null;
+  const label = citations[0]?.company
+    ? `${citations[0].company} ${citations[0].year ?? ''} filing, ${pages.join(', ')}`
+    : pages.join(', ');
+  return (
+    <span
+      className="confidence-badge confidence-badge--sm"
+      title="Source pages used for this answer"
+    >
+      <FileText size={12} /> {label}
+    </span>
+  );
+}
 
 interface Message {
   id: number;
@@ -152,11 +191,25 @@ export function AskPage() {
                 <div className="chat-bubble__body">
                   {renderAnswerWithHighlights(msg.text, msg.response.flagged_values)}
                 </div>
-                {msg.response.confidence && (
-                  <div className="chat-bubble__meta">
+                <div className="chat-bubble__meta">
+                  {msg.response.confidence && (
                     <ConfidenceBadge confidence={msg.response.confidence} />
-                  </div>
-                )}
+                  )}
+                  {msg.response.source === 'direct_lookup' && (
+                    <span
+                      className="confidence-badge confidence-badge--high confidence-badge--sm"
+                      title="Answered from extracted metrics — no LLM tokens used"
+                    >
+                      <Zap size={12} /> direct lookup, 0 LLM tokens
+                    </span>
+                  )}
+                  {msg.response.verification && (
+                    <VerificationBadge verification={msg.response.verification} />
+                  )}
+                  {msg.response.citations && (
+                    <CitationsLine citations={msg.response.citations} />
+                  )}
+                </div>
               </>
             ) : (
               <p className="chat-bubble__body">{msg.text}</p>

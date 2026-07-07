@@ -58,7 +58,8 @@ class FinancialGraph:
                 type="chunk",
                 text=chunk["text"],
                 company=company,
-                year=year
+                year=year,
+                page=chunk.get("page")
             )
 
             self.G.add_edge(filing_id, cid, rel="CONTAINS")
@@ -163,9 +164,11 @@ class FinancialGraph:
         metadatas = [
             {
                 "company": company,
-                "year": year
+                "year": year,
+                # Chroma metadata can't hold None — 0 means "page unknown"
+                "page": c.get("page") or 0
             }
-            for _ in parsed["chunks"]
+            for c in parsed["chunks"]
         ]
 
         if texts:
@@ -224,6 +227,10 @@ class FinancialGraph:
         company: str = None,
         top_k: int = 3
     ) -> list:
+        """Returns list of {"text", "company", "year", "page"} dicts —
+        page provenance travels with every retrieved chunk so answers
+        can cite where they came from. page is None when unknown (chunks
+        indexed before pages were tracked)."""
 
         try:
             q_embedding = self.embedder.encode([question]).tolist()[0]
@@ -236,8 +243,19 @@ class FinancialGraph:
                 where=where
             )
 
-            if results and results.get("documents"):
-                return results["documents"][0]
+            if results and results.get("documents") and results["documents"][0]:
+                docs = results["documents"][0]
+                metas = (results.get("metadatas") or [[]])[0]
+                out = []
+                for i, doc in enumerate(docs):
+                    meta = metas[i] if i < len(metas) else {}
+                    out.append({
+                        "text": doc,
+                        "company": meta.get("company"),
+                        "year": meta.get("year"),
+                        "page": meta.get("page") or None
+                    })
+                return out
 
         except Exception as e:
             print("Chroma query failed:", e)
@@ -286,7 +304,12 @@ class FinancialGraph:
         )[:top_k]
 
         return [
-            self.G.nodes[n]["text"]
+            {
+                "text": self.G.nodes[n]["text"],
+                "company": self.G.nodes[n].get("company"),
+                "year": self.G.nodes[n].get("year"),
+                "page": self.G.nodes[n].get("page")
+            }
             for n in top
         ]
 

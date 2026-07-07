@@ -78,8 +78,32 @@ export interface QueryRequest {
   question: string;
 }
 
+export interface Citation {
+  company: string | null;
+  year: string | number | null;
+  page: number | null;
+}
+
+export interface UnverifiedNumber {
+  raw: string;
+  value: number;
+  unit: string | null;
+}
+
+export interface Verification {
+  all_verified: boolean;
+  checked: number;
+  unverified: UnverifiedNumber[];
+  note: string;
+}
+
 export interface QueryResponse {
   answer: string;
+  latency?: number;
+  chunks_used?: number;
+  source?: 'direct_lookup';
+  citations?: Citation[];
+  verification?: Verification;
   confidence?: Confidence;
   sources?: string[];
   flagged_values?: Record<string, { value: string | number; confidence: Confidence }>;
