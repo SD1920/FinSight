@@ -8,6 +8,7 @@ import networkx as nx
 from sentence_transformers import SentenceTransformer
 
 from backend.entity_resolver import resolve_entity
+from backend.relation_extractor import extract_relations
 
 RELATION_TYPE_BY_LABEL = {
     "ORG": "MENTIONS_ORG",
@@ -28,7 +29,7 @@ class FinancialGraph:
         self.chroma = chromadb.PersistentClient(path="data/chroma")
         self.collection = self.chroma.get_or_create_collection("finsight")
 
-    def add_document(self, parsed: dict):
+    def add_document(self, parsed: dict, use_llm_fallback: bool = True):
         company = parsed["company"]
         year = str(parsed["year"])
         filing_id = f"{company}_{year}"
@@ -40,9 +41,14 @@ class FinancialGraph:
             type="filing",
             company=company,
             year=year,
+            sector=parsed.get("sector", "GENERAL"),
             metrics=parsed["metrics"]
         )
         self.G.add_edge(company, filing_id, rel="FILED")
+
+        # chunk_id -> list of (mention_text, resolved_eid) for ORG entities
+        # found in that chunk's text, used for Phase 2 relation extraction below
+        chunk_org_mentions = {}
 
         for chunk in parsed["chunks"]:
             cid = chunk["chunk_id"]
@@ -56,9 +62,15 @@ class FinancialGraph:
             )
 
             self.G.add_edge(filing_id, cid, rel="CONTAINS")
+            chunk_org_mentions[cid] = []
 
+        # NOTE: existing_orgs holds CANONICAL names (e.g. "Apple"), not raw
+        # mention text, so fuzzy matching in resolve_entity compares like
+        # with like. Previously this pulled data.get("text") (raw mentions),
+        # which made fuzzy-match quality depend on whichever variant got
+        # stored first — fixed here.
         existing_orgs = [
-            data.get("text")
+            data.get("canonical_id", "").replace("ORG_", "")
             for node, data in self.G.nodes(data=True)
             if data.get("type") == "entity" and data.get("label") == "ORG"
         ]
@@ -75,6 +87,8 @@ class FinancialGraph:
                     text=ent["text"],
                     canonical_id=eid
                 )
+                if ent["label"] == "ORG":
+                    existing_orgs.append(eid.replace("ORG_", ""))
 
             if not self.G.has_edge(company, eid):
                 self.G.add_edge(company, eid, rel=rel_type)
@@ -83,6 +97,65 @@ class FinancialGraph:
                 existing_rel = self.G.edges[company, eid].get("rel")
                 if existing_rel == "MENTIONS" and rel_type != "MENTIONS":
                     self.G.edges[company, eid]["rel"] = rel_type
+
+            # track which chunk(s) this ORG mention actually appears in,
+            # so Phase 2 relation extraction runs on the right chunk text
+            if ent["label"] == "ORG":
+                for chunk in parsed["chunks"]:
+                    if ent["text"] in chunk["text"]:
+                        chunk_org_mentions[chunk["chunk_id"]].append(
+                            (ent["text"], eid)
+                        )
+
+        # ===== Phase 2: typed relationship extraction between ORG entities
+        # co-occurring in the same chunk (e.g. SUPPLIER_TO, COMPETITOR_OF) =====
+        for chunk in parsed["chunks"]:
+            cid = chunk["chunk_id"]
+            mentions = chunk_org_mentions.get(cid, [])
+
+            if len(mentions) < 2:
+                continue
+
+            mention_texts = [m[0] for m in mentions]
+            mention_to_eid = dict(mentions)
+
+            relations = extract_relations(
+                chunk["text"],
+                mention_texts,
+                use_llm_fallback=use_llm_fallback
+            )
+
+            for rel in relations:
+                eid_a = mention_to_eid.get(rel["org_a"])
+                eid_b = mention_to_eid.get(rel["org_b"])
+
+                if not eid_a or not eid_b or eid_a == eid_b:
+                    continue
+
+                edge_attrs = {
+                    "rel": rel["relation"],
+                    "source": rel["source"],
+                    "chunk_id": cid,
+                    # nx.Graph is undirected — it does NOT preserve which
+                    # node was passed first to add_edge(). Relation types
+                    # like SUPPLIER_TO/SUBSIDIARY_OF/ACQUIRED are directional
+                    # in meaning, so the direction has to be stored explicitly
+                    # as data, not inferred from tuple order.
+                    "from": eid_a,
+                    "to": eid_b
+                }
+                if rel["source"] == "llm":
+                    edge_attrs["confidence"] = rel.get("confidence", "low")
+
+                if self.G.has_edge(eid_a, eid_b):
+                    # don't overwrite a pattern-sourced edge with a lower
+                    # confidence LLM-sourced guess for the same pair
+                    existing_source = self.G.edges[eid_a, eid_b].get("source")
+                    if existing_source == "pattern" and rel["source"] == "llm":
+                        continue
+                    self.G.edges[eid_a, eid_b].update(edge_attrs)
+                else:
+                    self.G.add_edge(eid_a, eid_b, **edge_attrs)
 
         # ===== ChromaDB indexing =====
         texts = [c["text"] for c in parsed["chunks"]]
@@ -134,6 +207,16 @@ class FinancialGraph:
             metrics_by_year[year] = data.get("metrics", {})
 
         return metrics_by_year
+
+    def get_filing_sector(self, company: str, year: str) -> str | None:
+        """Returns the detected sector for a specific company+year filing,
+        or None if no such filing exists. Used by /red_flags and
+        /recommendation endpoints to route to the correct sector-specific
+        rule set without the caller needing to re-detect it."""
+        filing_id = f"{company}_{year}"
+        if not self.G.has_node(filing_id):
+            return None
+        return self.G.nodes[filing_id].get("sector")
 
     def get_relevant_chunks(
         self,
@@ -226,6 +309,71 @@ class FinancialGraph:
 
         return result
 
+    def get_company_graph(self, company: str) -> dict:
+        """Returns this company's subgraph as JSON-safe data for the
+        /graph/{company} demo endpoint — nodes the company connects to
+        (filings, entities) plus all edges among them, with typed
+        entity-relation edges separated out for visibility."""
+        if not self.G.has_node(company):
+            return {"company": company, "found": False}
+
+        node_ids = {company}
+        node_ids.update(self.G.neighbors(company))
+
+        # also pull in neighbors-of-neighbors one hop further, so
+        # entity-to-entity relation edges (e.g. Foxconn-Apple) show up
+        # even though Foxconn isn't directly linked to the company node
+        for n in list(node_ids):
+            node_ids.update(self.G.neighbors(n))
+
+        nodes = []
+        for n in node_ids:
+            data = dict(self.G.nodes[n])
+            data.pop("text", None)  # skip full chunk text, too noisy for this view
+            data["id"] = n
+            nodes.append(data)
+
+        edges = []
+        relations = []
+        seen = set()
+
+        for n in node_ids:
+            for neighbor in self.G.neighbors(n):
+                if neighbor not in node_ids:
+                    continue
+                edge_key = frozenset([n, neighbor])
+                if edge_key in seen:
+                    continue
+                seen.add(edge_key)
+
+                edge_data = dict(self.G.edges[n, neighbor])
+                rel = edge_data.get("rel")
+
+                if rel in (
+                    "SUBSIDIARY_OF", "COMPETITOR_OF", "SUPPLIER_TO",
+                    "PARTNERED_WITH", "ACQUIRED", "BOARD_OVERLAP_WITH"
+                ):
+                    relations.append({
+                        "from": edge_data.get("from", n),
+                        "to": edge_data.get("to", neighbor),
+                        "relation": rel,
+                        "source": edge_data.get("source"),
+                        "confidence": edge_data.get("confidence")
+                    })
+                else:
+                    edges.append({
+                        "from": n, "to": neighbor, "rel": rel
+                    })
+
+        return {
+            "company": company,
+            "found": True,
+            "node_count": len(nodes),
+            "nodes": nodes,
+            "structural_edges": edges,
+            "typed_relations": relations
+        }
+
     def save(self, path: str):
         data = nx.node_link_data(self.G)
 
@@ -249,48 +397,53 @@ class FinancialGraph:
 if __name__ == "__main__":
     fg = FinancialGraph()
 
-    dummy = {
-        "company": "Apple",
-        "year": "2022",
-        "file": "test.pdf",
-        "char_count": 100,
-        "chunk_count": 1,
-        "metrics": {
-            "revenue": 394300000000.0,
-            "net_income": 99800000000.0
-        },
-        "entities": [
-            {
-                "text": "Apple Inc.",
-                "label": "ORG"
-            }
-        ],
-        "chunks": [
-            {
-                "chunk_id": "Apple_2022_0000",
-                "company": "Apple",
-                "year": "2022",
-                "text": "Apple reported revenue of $394.3 billion in fiscal year 2022."
-            }
-        ]
+    doc1 = {
+        "company": "Apple", "year": "2022", "file": "test1.pdf",
+        "char_count": 100, "chunk_count": 1,
+        "metrics": {"revenue": 394300000000.0},
+        "entities": [{"text": "Apple Inc.", "label": "ORG"}],
+        "chunks": [{"chunk_id": "Apple_2022_0000", "company": "Apple", "year": "2022",
+                    "text": "Apple Inc. reported revenue of $394.3 billion."}]
     }
 
-    fg.add_document(dummy)
+    doc2 = {
+        "company": "Apple", "year": "2023", "file": "test2.pdf",
+        "char_count": 100, "chunk_count": 1,
+        "metrics": {"revenue": 383300000000.0},
+        "entities": [{"text": "AAPL", "label": "ORG"}, {"text": "Apple", "label": "ORG"}],
+        "chunks": [{"chunk_id": "Apple_2023_0000", "company": "Apple", "year": "2023",
+                    "text": "AAPL reported revenue for fiscal 2023."}]
+    }
 
-    print(
-        fg.get_company_metrics("Apple")
-    )
+    doc3 = {
+        "company": "Apple", "year": "2024", "file": "test3.pdf",
+        "char_count": 150, "chunk_count": 1,
+        "metrics": {"revenue": 391000000000.0},
+        "entities": [
+            {"text": "Apple", "label": "ORG"},
+            {"text": "Foxconn", "label": "ORG"}
+        ],
+        "chunks": [{"chunk_id": "Apple_2024_0000", "company": "Apple", "year": "2024",
+                    "text": "Foxconn is a major supplier to Apple for iPhone assembly."}]
+    }
 
-    print(
-        fg.get_relevant_chunks(
-            "What was Apple revenue?",
-            "Apple"
-        )
-    )
+    fg.add_document(doc1, use_llm_fallback=False)
+    fg.add_document(doc2, use_llm_fallback=False)
+    fg.add_document(doc3, use_llm_fallback=False)
 
-    print(
-        fg.compare_companies(
-            ["Apple"],
-            "revenue"
-        )
-    )
+    org_nodes = [n for n, d in fg.G.nodes(data=True)
+                 if d.get("type") == "entity" and d.get("label") == "ORG"]
+    print("ORG entity nodes:", org_nodes)
+    print("Total nodes:", fg.G.number_of_nodes())
+    print("Total edges:", fg.G.number_of_edges())
+
+    print("\nEntity-to-entity typed relations:")
+    for u, v, data in fg.G.edges(data=True):
+        if data.get("rel") not in (
+            "FILED", "CONTAINS", "MENTIONS", "MENTIONS_ORG",
+            "MENTIONS_LOCATION", "MENTIONS_PERSON", "MENTIONS_PRODUCT",
+            "MENTIONS_MONEY", "MENTIONS_DATE"
+        ):
+            from_node = data.get("from", u)
+            to_node = data.get("to", v)
+            print(f"  {from_node} --[{data.get('rel')}]--> {to_node}  (source={data.get('source')})")

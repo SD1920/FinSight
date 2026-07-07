@@ -8,7 +8,6 @@ LEGAL_SUFFIXES = [
 ]
 
 KNOWN_ALIASES = {
-    # US
     "apple": "Apple", "aapl": "Apple", "apple inc": "Apple",
     "microsoft": "Microsoft", "msft": "Microsoft",
     "amazon": "Amazon", "amzn": "Amazon", "amazoncom": "Amazon",
@@ -17,7 +16,6 @@ KNOWN_ALIASES = {
     "3m": "3M",
     "boeing": "Boeing", "the boeing company": "Boeing",
     "amd": "AMD", "advanced micro devices": "AMD",
-    # India
     "hdfc bank": "HDFC Bank", "hdfc": "HDFC Bank",
     "tcs": "TCS", "tata consultancy services": "TCS",
     "infosys": "Infosys", "infy": "Infosys",
@@ -71,6 +69,41 @@ def resolve_entity(text: str, label: str, existing_orgs: list = None) -> str:
             return f"ORG_{best_match}"
 
     return f"ORG_{normalized.title()}"
+
+
+def format_money(value: float, currency: str = "USD") -> str:
+    """Format a raw monetary value for display, currency-aware.
+
+    Takes an explicit `currency` ("INR" or "USD") rather than guessing
+    from the company name — guessing is unreliable (the same product
+    handles both US and Indian filings, and even Indian companies
+    sometimes report figures in USD). Callers should pass the
+    `currency` tag that metrics_extractor.py now attaches to each
+    extracted metric, e.g.:
+
+        formatted = format_money(raw["value"], raw.get("currency", "USD"))
+
+    INR values are shown in crore (and lakh crore for very large
+    figures) since that's the unit Indian filings and their readers
+    actually think in — converting to USD billions would require an
+    exchange-rate assumption that goes stale and adds a layer of
+    unnecessary approximation on top of an already-extracted figure.
+    """
+    if value is None:
+        return "N/A"
+
+    if currency == "INR":
+        crore = value / 1_00_00_000  # 1 crore = 10,000,000
+        if abs(crore) >= 1_00_000:  # >= 1 lakh crore
+            return f"₹{crore / 1_00_000:.2f} Lakh Cr"
+        return f"₹{crore:,.1f} Cr"
+
+    # USD (default)
+    if abs(value) >= 1_000_000_000:
+        return f"${value / 1_000_000_000:.1f}B"
+    if abs(value) >= 1_000_000:
+        return f"${value / 1_000_000:.1f}M"
+    return f"${value:,.2f}"
 
 
 if __name__ == "__main__":
