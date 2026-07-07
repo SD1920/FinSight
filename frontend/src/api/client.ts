@@ -10,7 +10,12 @@ import type {
   CompaniesResponse,
 } from '../types/api';
 
-const BASE_URL = '/api';
+// Dev: '/api' is proxied to the backend by Vite (vite.config.ts).
+// Production (single-container deploy): built with VITE_API_BASE='' so
+// requests hit the same origin that serves the static bundle.
+const BASE_URL =
+  (import.meta as ImportMeta & { env?: Record<string, string | undefined> })
+    .env?.VITE_API_BASE ?? '/api';
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE_URL}${path}`, {
