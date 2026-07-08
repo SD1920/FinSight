@@ -31,6 +31,16 @@
           "value": 19.6,
           "ratio": true,
           "source": "p52: Capital Adequacy Ratio 19.6%"
+        },
+        "gross_npa_pct": {
+          "value": 1.33,
+          "ratio": true,
+          "source": "'GNPA stood at 1.33 per cent' / 'Gross NPA: 1.33 per cent of gross advances'"
+        },
+        "net_npa_pct": {
+          "value": 0.43,
+          "ratio": true,
+          "source": "p52: Net NPA 0.43%"
         }
       },
       "direct_questions": [

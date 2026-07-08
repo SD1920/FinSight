@@ -633,17 +633,21 @@ def find_ratio_in_text(text: str, keywords: list) -> float | None:
         pattern = r"\b" + re.escape(kw.lower()) + r"\b"
         for m in list(re.finditer(pattern, text_lower))[:20]:
             snippet = text_lower[m.start():m.start() + 200]
-            # Indian filings state ratios as "19.6%" AND "19.6 per cent" —
-            # counting both lets the repeated true value outvote a one-off
-            # layout-scrambled pairing
+            # Indian filings state ratios as "19.6%", "19.6 per cent" AND
+            # in table form "ratio (%) 1.33" (number AFTER the % sign) —
+            # counting every form lets the repeated true value outvote a
+            # one-off layout-scrambled pairing
             pct = re.search(r"(\d+\.?\d*)\s*(?:%|per\s?cent\b|percent\b)", snippet)
+            if not pct:
+                pct = re.search(r"\(%\)\s*(\d+\.?\d*)", snippet)
             if pct:
                 try:
                     votes.append(float(pct.group(1)))
                 except ValueError:
                     continue
-        if votes:
-            break  # keywords are ordered most-specific first; don't dilute
+    # NOTE: all keywords vote (no early break) — for ratios the keyword
+    # list is true synonyms ("gross npa"/"gnpa"), and the synonym
+    # occurrences are exactly what outvotes a scrambled one-off
 
     if not votes:
         return None
