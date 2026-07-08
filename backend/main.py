@@ -97,8 +97,8 @@ def try_direct_metric_answer(
     return None
 
 
-@app.get("/")
-def root():
+@app.get("/health")
+def health():
     return {
         "status": "ok",
         "service": "FinSight API"
@@ -440,6 +440,16 @@ def list_companies():
     return {
         "companies": list(companies)
     }
+
+
+# ── static frontend (single-container deploys) ───────────────
+# When a built React bundle exists (Docker image / production), serve it
+# from the same origin. Mounted LAST so every API route above wins first.
+# In dev this directory doesn't exist and Vite serves the frontend instead.
+_FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+if _FRONTEND_DIST.is_dir():
+    from fastapi.staticfiles import StaticFiles
+    app.mount("/", StaticFiles(directory=str(_FRONTEND_DIST), html=True), name="frontend")
 
 
 @app.get("/graph/{company}")

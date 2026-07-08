@@ -1,3 +1,13 @@
+---
+title: FinSight
+emoji: 📊
+colorFrom: blue
+colorTo: green
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # FinSight — Grounded Financial Filing Analyzer
 
 Upload an annual report or 10-K. Ask questions. Get answers where **every number is traceable to the document** — with a confidence label, a sector-aware red-flag scan, and an auditable BUY / HOLD / AVOID / SKIP call. Built for the case where the filing is confidential and cloud AI is not an option.
@@ -77,6 +87,18 @@ No Ollama and no Groq key? Metric Q&A, red flags, and recommendations still work
 | `GET /report/{company}/{year}` | Structured narrative report (LLM, grounded on extracted metrics) |
 | `POST /compare` | Compare a metric across companies |
 | `GET /companies` | List indexed companies |
+
+## Deploy (Hugging Face Spaces, free)
+
+The repo doubles as a Docker Space — the YAML header above is its config. One container builds the React frontend, installs the backend, and **parses the committed demo filing at image-build time**, so the Space boots with HDFC Bank's annual report already indexed.
+
+```bash
+# once: create a Docker-SDK Space at huggingface.co/new-space, then
+git remote add space https://huggingface.co/spaces/<user>/FinSight
+git push space main
+```
+
+In the Space settings add secrets: `GROQ_API_KEY` (narration) — `LLM_BACKEND=groq` is already set in the image. The hosted demo uses cloud narration by design; the private, fully-local mode is what you get by cloning the repo and running Ollama. Red flags, recommendations, and direct metric lookup work on the Space even with no key set.
 
 ## Measured results
 

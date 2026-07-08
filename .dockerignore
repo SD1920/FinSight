@@ -1,0 +1,13 @@
+.git
+venv
+frontend/node_modules
+frontend/dist
+data/chroma
+data/graph.json
+archive
+finsight-frontend.zip
+tests
+eval/results.json
+__pycache__
+*.pyc
+.env
