@@ -145,7 +145,7 @@ export function ReportPage() {
               </h3>
               {redFlags.error ? (
                 <Alert variant="warning">{redFlags.error}</Alert>
-              ) : redFlags.red_flags?.length === 0 ? (
+              ) : !redFlags.red_flags?.length ? (
                 <p className="empty-state">No red flags detected for this filing.</p>
               ) : (
                 <div className="flags-list">

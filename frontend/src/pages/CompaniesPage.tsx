@@ -23,8 +23,13 @@ export function CompaniesPage() {
       .finally(() => setLoading(false));
   }, []);
 
-  const filtered = companies.filter((c) =>
-    c.company.toLowerCase().includes(search.toLowerCase())
+  // defensive: an unexpected API shape must degrade to an empty list,
+  // not throw mid-render (a render crash freezes the page on the spinner)
+  const filtered = companies.filter(
+    (c) =>
+      typeof c?.company === 'string' &&
+      Array.isArray(c?.years) &&
+      c.company.toLowerCase().includes(search.toLowerCase())
   );
 
   return (

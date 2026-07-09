@@ -14,7 +14,12 @@ from pydantic import BaseModel
 from backend.parser import parse_document
 from backend.graph import FinancialGraph
 from backend.llm import ask, generate_report, compare_companies as llm_compare
-from backend.red_flags import evaluate_red_flags, get_value
+from backend.red_flags import (
+    evaluate_red_flags,
+    get_value,
+    FLAG_SEVERITY,
+    DEFAULT_SEVERITY,
+)
 from backend.recommendations import evaluate_recommendation
 from backend.entity_resolver import format_money
 from backend.verifier import verify_answer
@@ -47,10 +52,42 @@ class QueryRequest(BaseModel):
     company: str | None = None
 
 
+class CompareEntry(BaseModel):
+    company: str
+    year: str | int
+
+
 class CompareRequest(BaseModel):
-    companies: list[str]
+    # Two accepted shapes:
+    #   {"entries": [{"company": "HDFC", "year": "2025"}, ...]}   (the UI)
+    #   {"companies": ["HDFC", "TCS"], "metric": "revenue"}        (legacy/API)
+    # The UI shape came later; the frontend was shipped against it while
+    # the backend still only knew the legacy one — that mismatch 422'd
+    # every Compare click. Both now work.
+    entries: list[CompareEntry] | None = None
+    companies: list[str] | None = None
     metric: str = "revenue"
     question: str | None = None
+
+
+# Ratio metrics from find_ratio_in_text are percentages (or multiples),
+# not money — running them through format_money would render
+# gross_npa_pct 1.33 as "$1.33". Money metrics are dicts carrying their
+# own currency tag; everything else falls back to a bare number.
+PERCENT_METRIC_KEYS = {"casa_ratio", "capital_adequacy", "attrition"}
+BARE_NUMBER_METRIC_KEYS = {"de_ratio", "eps"}
+
+
+def format_metric_value(key: str, raw) -> str:
+    value, _ = get_value(raw)
+    if value is None:
+        return "N/A"
+    if key.endswith("_pct") or key in PERCENT_METRIC_KEYS:
+        return f"{value}%"
+    if key in BARE_NUMBER_METRIC_KEYS:
+        return f"{value}"
+    currency = raw.get("currency", "USD") if isinstance(raw, dict) else "USD"
+    return format_money(value, currency)
 
 
 def try_direct_metric_answer(
@@ -84,7 +121,8 @@ def try_direct_metric_answer(
 
                 label = key.replace("_", " ")
 
-                answer = f"{company} {year_str} {label}: {value}"
+                formatted = format_metric_value(key, raw)
+                answer = f"{company} {year_str} {label}: {formatted}"
 
                 if confidence in ("low", "medium"):
                     answer += (
@@ -206,19 +244,14 @@ def query(req: QueryRequest):
                             "confidence",
                             "unknown"
                         )
-                        currency = raw.get("currency", "USD")
                     else:
                         val = raw
                         confidence = "n/a"
-                        currency = "USD"
 
                     if val is None:
                         continue
 
-                    formatted = format_money(
-                        val,
-                        currency
-                    )
+                    formatted = format_metric_value(key, raw)
 
                     line = (
                         f"{req.company} {year} "
@@ -330,6 +363,8 @@ def get_report(company: str, year: str):
         "year": year,
         "metrics": year_metrics,
         "report": report,
+        # alias: the frontend's Report type reads `narrative`
+        "narrative": report,
         "latency": round(time.time() - t0, 2),
         "citations": citations,
         "verification": verification
@@ -349,12 +384,40 @@ def get_red_flags(company: str, year: str):
             detail=f"No data for {company} {year}"
         )
 
-    return evaluate_red_flags(
+    result = evaluate_red_flags(
         fg,
         company,
         year,
         sector=sector
     )
+
+    # The frontend reads `red_flags` as [{flag, severity, detail}] with a
+    # word-label severity; the engine emits `flags_triggered` with numeric
+    # severity weights. Reading the missing key crashed the Report page
+    # mid-render (undefined.map), which looked like an endless load.
+    # Adapt here at the API layer — the engine and its tests stay as-is.
+    def severity_label(weight: int) -> str:
+        if weight >= 35:
+            return "critical"
+        if weight >= 30:
+            return "high"
+        if weight >= 20:
+            return "medium"
+        return "low"
+
+    result["red_flags"] = [
+        {
+            "flag": f["flag"],
+            "severity": severity_label(
+                FLAG_SEVERITY.get(f["flag"], DEFAULT_SEVERITY)
+            ),
+            "detail": f["message"],
+            "confidence": f.get("confidence"),
+        }
+        for f in result.get("flags_triggered", [])
+    ]
+
+    return result
 
 
 @app.get("/recommendation/{company}/{year}")
@@ -370,12 +433,15 @@ def get_recommendation(company: str, year: str):
             detail=f"No data for {company} {year}"
         )
 
-    return evaluate_recommendation(
+    result = evaluate_recommendation(
         fg,
         company,
         year,
         sector=sector
     )
+    # alias: the frontend's RecommendationResponse type reads `reasoning`
+    result["reasoning"] = result.get("reason")
+    return result
 
 
 @app.get("/metrics/{company}")
@@ -397,6 +463,48 @@ def get_metrics(company: str):
 @app.post("/compare")
 def compare(req: CompareRequest):
     t0 = time.time()
+
+    # ── UI shape: per-filing comparison across ALL extracted metrics ──
+    if req.entries:
+        filings = []
+        for e in req.entries:
+            year = str(e.year)
+            metrics = fg.get_company_metrics(e.company).get(year, {})
+            filings.append((e.company, year, metrics))
+
+        metric_keys: list[str] = []
+        for _, _, m in filings:
+            for k in m:
+                if k not in metric_keys:
+                    metric_keys.append(k)
+
+        comparison = {
+            k: {f"{c}__{y}": m.get(k) for c, y, m in filings}
+            for k in metric_keys
+        }
+
+        resp = {
+            "companies": [
+                {"company": c, "year": y} for c, y, _ in filings
+            ],
+            "comparison": comparison,
+            "latency": round(time.time() - t0, 2),
+        }
+
+        missing = [f"{c} ({y})" for c, y, m in filings if not m]
+        if missing:
+            resp["error"] = (
+                "No filing found for: " + ", ".join(missing)
+                + " — those columns will be empty."
+            )
+        return resp
+
+    # ── legacy shape: one metric across companies + LLM analysis ──
+    if not req.companies:
+        raise HTTPException(
+            status_code=422,
+            detail="Provide either 'entries' or 'companies'."
+        )
 
     metric_data = fg.compare_companies(
         req.companies,
@@ -431,27 +539,36 @@ def compare(req: CompareRequest):
 
 @app.get("/companies")
 def list_companies():
-    companies = set()
+    # Frontend contract: [{company, years[]}] — it renders one card per
+    # company with a pill per filing year. The old bare-strings shape made
+    # the Companies page crash mid-render (entry.years is undefined),
+    # which looked like an endless load.
+    entries = []
 
     for node, data in fg.G.nodes(data=True):
         if data.get("type") == "company":
-            companies.add(node)
+            years = sorted(fg.get_company_metrics(node).keys())
+            entries.append({"company": node, "years": years})
+
+    entries.sort(key=lambda e: e["company"].lower())
 
     return {
-        "companies": list(companies)
+        "companies": entries
     }
-
-
-# ── static frontend (single-container deploys) ───────────────
-# When a built React bundle exists (Docker image / production), serve it
-# from the same origin. Mounted LAST so every API route above wins first.
-# In dev this directory doesn't exist and Vite serves the frontend instead.
-_FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
-if _FRONTEND_DIST.is_dir():
-    from fastapi.staticfiles import StaticFiles
-    app.mount("/", StaticFiles(directory=str(_FRONTEND_DIST), html=True), name="frontend")
 
 
 @app.get("/graph/{company}")
 def get_graph(company: str):
     return fg.get_company_graph(company)
+
+
+# ── static frontend (single-container deploys) ───────────────
+# When a built React bundle exists (Docker image / production), serve it
+# from the same origin. Mounted LAST so every API route above wins first —
+# it previously sat above /graph, which made /graph unreachable in
+# production (the catch-all mount swallowed it).
+# In dev this directory doesn't exist and Vite serves the frontend instead.
+_FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+if _FRONTEND_DIST.is_dir():
+    from fastapi.staticfiles import StaticFiles
+    app.mount("/", StaticFiles(directory=str(_FRONTEND_DIST), html=True), name="frontend")
