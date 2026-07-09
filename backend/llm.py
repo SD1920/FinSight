@@ -191,29 +191,53 @@ def generate(prompt: str, max_tokens: int = 400) -> str:
 # ── public narration API (signatures unchanged for main.py) ──
 
 
-def ask(question: str, context: str, max_tokens: int = 400) -> str:
-    prompt = f"""You are a professional financial analyst.
+# Questions that invite the model to do math — the one thing this
+# product never lets an LLM do. The prompt rule alone was ignored by
+# the 70B model when a user literally asked it to "calculate" (observed
+# live); a per-question reminder in last position holds better.
+CALC_INTENT_RE = re.compile(
+    r"\b(calculate|compute|estimate|derive|difference|growth|increase|decrease)\b",
+    re.IGNORECASE,
+)
+
+
+def build_ask_prompt(question: str, context: str) -> str:
+    """Prompt for /query RAG answers. Exposed for testability — the
+    discipline rules ARE product behavior, so tests pin them."""
+    calc_reminder = ""
+    if CALC_INTENT_RE.search(question):
+        calc_reminder = (
+            "\n(Reminder: report ONLY figures stated verbatim in the "
+            "context. Do NOT compute, even though the question asks for "
+            "a calculation — list the stated inputs instead.)"
+        )
+
+    return f"""You are a professional financial analyst.
 
 Use ONLY the context below to answer the question.
-
-Rules:
-- Use only facts explicitly present in the context.
-- Do not use external knowledge.
-- Do not infer or speculate.
-- Do NOT perform arithmetic or derive values that are not explicitly
-  stated. If the question requires a calculation, list the stated input
-  figures and reply: "Derived value not stated in filing."
-- If the answer is not present, reply: "Not available in filing."
 
 Context:
 {context}
 
 Question:
-{question}
+{question}{calc_reminder}
+
+Rules (follow ALL of them):
+- Use only facts explicitly present in the context.
+- Do not use external knowledge.
+- Do not infer or speculate.
+- If the question refers to statements or items that are not actually
+  included in it, say the statements are missing — never invent them.
+- If the answer is not present, reply: "Not available in filing."
+- NEVER perform arithmetic or derive values not explicitly stated —
+  even when the question says "calculate". List the stated input
+  figures and reply: "Derived value not stated in filing."
 
 Answer:"""
 
-    return generate(prompt, max_tokens)
+
+def ask(question: str, context: str, max_tokens: int = 400) -> str:
+    return generate(build_ask_prompt(question, context), max_tokens)
 
 
 def generate_report(company: str, year: str, metrics: dict, context: str) -> str:

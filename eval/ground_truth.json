@@ -1,5 +1,5 @@
 {
- "_comment": "Hand-labeled ground truth. Every value below was read directly from the named filing (page refs included) — not from memory or the web. Values are absolute rupees (crore = 1e7). Add more filings by dropping the PDF in data/uploads and appending an entry.",
+ "_comment": "Hand-labeled ground truth. Every value read directly from the named filing (page refs included) - not from memory or the web. Values are absolute rupees (crore = 1e7). CONVENTION: standalone parent-company figures (matches what the narrative MD&A quotes as the headline). Known limitation: some balance-sheet items (TCS cash) are only extractable from the consolidated statement tables - scope noted per metric. Add filings by dropping the PDF and appending an entry.",
  "filings": [
   {
    "company": "HDFC Bank",
@@ -84,6 +84,59 @@
       "1,068"
      ],
      "source": "p8: '1,068 crore CSR Spend on Parivartan projects'"
+    }
+   ]
+  },
+  {
+   "company": "TCS",
+   "year": "2024",
+   "file": "C:/Users/sanja/Desktop/Projects/Datasets/Datasets/TCS_annual-report-2023-2024.pdf",
+   "_file_note": "absolute local path, not in repo; run_eval skips extraction grading when missing",
+   "sector": "IT",
+   "metrics": {
+    "revenue": {
+     "value": 2023590000000,
+     "source": "p56: 'On a standalone basis, the revenue for FY 2024 was ₹2,02,359 crore'"
+    },
+    "net_income": {
+     "value": 435590000000,
+     "source": "p55/p56 standalone: PAT FY24 ₹43,559 crore (consolidated attributable: 45,908)"
+    },
+    "cash": {
+     "value": 90160000000,
+     "source": "p180: 'Cash and cash equivalents 8(c) 9,016' (consolidated BS - scope mix, known limitation)"
+    },
+    "ebit_margin": {
+     "value": 24.6,
+     "source": "p8/p17: operating margin 24.6%"
+    },
+    "attrition": {
+     "value": 12.5,
+     "source": "p9: attrition 12.5% (LTM)"
+    }
+   },
+   "direct_questions": [
+    "What was TCS attrition in 2024?",
+    "What was TCS net income in 2024?"
+   ],
+   "open_questions": [
+    "How is TCS investing in AI and GenAI?"
+   ],
+   "retrieval_questions": [
+    {
+     "question": "What was TCS order book TCV in FY2024?",
+     "expect_any": [
+      "42.7"
+     ],
+     "source": "p8: all-time high order book US$42.7 billion"
+    },
+    {
+     "question": "How many employees did TCS have at the end of FY2024?",
+     "expect_any": [
+      "601,546",
+      "601546"
+     ],
+     "source": "p148: 601,546 employees"
     }
    ]
   }

@@ -610,8 +610,13 @@ def list_companies():
 
 
 @app.get("/graph/{company}")
-def get_graph(company: str):
-    return fg.get_company_graph(canonical_company_name(company))
+def get_graph(company: str, scope: str = "single"):
+    # scope: "single" = this company's own subgraph (default);
+    # "connected" = include 2nd-hop shared entities and the other
+    # companies they bridge to
+    if scope not in ("single", "connected"):
+        scope = "single"
+    return fg.get_company_graph(canonical_company_name(company), scope=scope)
 
 
 # ── static frontend (single-container deploys) ───────────────

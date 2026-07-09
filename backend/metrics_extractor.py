@@ -294,6 +294,40 @@ def keyword_distance(context: str, keywords: list) -> int:
     return best if best is not None else 1_000_000
 
 
+# ── prior-year guard ─────────────────────────────────────────
+# Filings state last year's figure right next to this year's ("PAT for
+# FY 2024 was ₹45,908 crore ... over the PAT of ₹42,147 crore in FY
+# 2023"). The prior-year number often sits CLOSER to the metric label,
+# so proximity ranking picks it. The year marker that disambiguates
+# ("in FY 2023", "in the previous year") comes AFTER the number — a
+# small forward peek catches it where the backward context can't.
+FORWARD_YEAR_WINDOW = 32
+
+_YEAR_TOKEN_RE = re.compile(r"(?:FY\s?'?|March 31,\s?)?(19\d\d|20\d\d)")
+_PRIOR_PHRASE_RE = re.compile(r"previous year|prior year", re.IGNORECASE)
+
+
+def is_prior_period_candidate(
+    text: str, match_end: int, filing_year: str | None
+) -> bool:
+    """True when the text right after a matched number marks it as a
+    prior period's figure: an explicit different year ("in FY 2023" on a
+    2024 filing) or a "previous/prior year" phrase."""
+    if not filing_year:
+        return False
+    fwd = text[match_end:match_end + FORWARD_YEAR_WINDOW]
+    if _PRIOR_PHRASE_RE.search(fwd):
+        return True
+    try:
+        target = int(str(filing_year)[:4])
+    except ValueError:
+        return False
+    for m in _YEAR_TOKEN_RE.finditer(fwd):
+        if int(m.group(1)) != target:
+            return True
+    return False
+
+
 def demote_confidence(confidence: str) -> str:
     """Drop a confidence label by one level. Used when a candidate's
     surrounding section doesn't belong to the target company (e.g. a
@@ -315,7 +349,8 @@ def find_metric_candidates(
     max_val: float = 1e15,
     context_window: int = 150,
     company: str | None = None,
-    competing_keywords: list | None = None
+    competing_keywords: list | None = None,
+    filing_year: str | None = None
 ) -> list:
     """
     Scan the document for ALL plausible matches of a metric near the
@@ -408,6 +443,11 @@ def find_metric_candidates(
             if owner_match is False:
                 confidence = demote_confidence(confidence)
 
+        prior = is_prior_period_candidate(
+            normalized_text, match.end(), filing_year)
+        if prior:
+            confidence = demote_confidence(confidence)
+
         candidates.append({
             "value": val,
             "context": context.strip(),
@@ -415,7 +455,8 @@ def find_metric_candidates(
             "source": "regex",
             "currency": "INR",  # this pattern only matches after an explicit ₹ symbol
             "char_pos": char_pos,
-            "kw_distance": keyword_distance(context, keywords)
+            "kw_distance": keyword_distance(context, keywords),
+            "prior_period": prior
         })
 
     # ── approach 1b: garbled-symbol fallback (font-encoding artifacts) ──
@@ -482,6 +523,11 @@ def find_metric_candidates(
             if owner_match is False:
                 confidence = demote_confidence(confidence)
 
+        prior = is_prior_period_candidate(
+            normalized_text, match.end(), filing_year)
+        if prior:
+            confidence = demote_confidence(confidence)
+
         candidates.append({
             "value": val,
             "context": context.strip(),
@@ -489,8 +535,74 @@ def find_metric_candidates(
             "source": "regex_garbled_symbol",
             "currency": "INR",  # this pattern requires crore/lakh confirmation by construction
             "char_pos": char_pos,
-            "kw_distance": keyword_distance(context, keywords)
+            "kw_distance": keyword_distance(context, keywords),
+            "prior_period": prior
         })
+
+    # ── approach 1c: statement-table rows (bare numbers, implied crore) ──
+    # Balance sheets state the unit ONCE in a header ("₹ crore") and the
+    # rows are bare: "Cash and cash equivalents 8(c) 9,016 7,123". No ₹
+    # near the number means the patterns above never see it — a real
+    # filing's cash figure was unreachable through any of them. Capture
+    # keyword-led rows with an implied-crore reading. ALWAYS low
+    # confidence (no explicit unit) so it never outranks an explicit-unit
+    # candidate on confidence — only on label proximity, which is the
+    # honest signal a table row has. Only applied to crore-denominated
+    # documents.
+    if re.search(r"\bcrore\b", normalized_text[:600_000], re.IGNORECASE):
+        for kw_spec in keywords:
+            kw = kw_spec[0] if isinstance(kw_spec, tuple) else kw_spec
+            if len(kw) < 5:
+                continue  # "PAT"-length keywords too collision-prone here
+            row_pattern = (
+                re.escape(kw.lower())
+                # gap: optional note ref "8(c)" and/or short words —
+                # never digits-with-commas, ₹, or newlines
+                + r"(?:\s*\d{1,2}\s*\([a-z]\))?[A-Za-z\s\(\)\-,:]{0,26}?"
+                # first grouped number on the row (current year column)
+                + r"(\d{1,2},\d{2,3}(?:,\d{3})*(?:\.\d+)?)\b"
+            )
+            for match in re.finditer(
+                row_pattern, normalized_text[:REGEX_SCAN_LIMIT], re.IGNORECASE
+            ):
+                char_pos = match.start()
+                context = same_sentence_context(
+                    normalized_text, match.start(1), context_window)
+
+                raw_num = match.group(1)
+                try:
+                    val = float(raw_num.replace(",", ""))
+                except ValueError:
+                    continue
+                val *= 10_000_000  # implied crore
+
+                if not (min_val <= val <= max_val):
+                    continue
+
+                span_key = (match.start(1), round(val, 2))
+                if span_key in seen_spans:
+                    continue
+                seen_spans.add(span_key)
+
+                confidence = "low"  # implied unit — never trust outright
+                if company:
+                    owner = find_section_owner(char_pos, headings)
+                    if is_target_company(owner, company) is False:
+                        continue  # subsidiary table row: skip entirely
+
+                prior = is_prior_period_candidate(
+                    normalized_text, match.end(1), filing_year)
+
+                candidates.append({
+                    "value": val,
+                    "context": context.strip(),
+                    "confidence": confidence,
+                    "source": "table_row",
+                    "currency": "INR",
+                    "char_pos": char_pos,
+                    "kw_distance": keyword_distance(context, keywords),
+                    "prior_period": prior
+                })
 
     # ── approach 2: spaCy MONEY entities fallback (western $/£ formats) ──
     nlp = get_spacy_nlp()
@@ -531,6 +643,11 @@ def find_metric_candidates(
                 if owner_match is False:
                     confidence = demote_confidence(confidence)
 
+            prior = is_prior_period_candidate(
+                normalized_text, ent.end_char, filing_year)
+            if prior:
+                confidence = demote_confidence(confidence)
+
             candidates.append({
                 "value": val,
                 "context": context.strip(),
@@ -538,7 +655,8 @@ def find_metric_candidates(
                 "source": "spacy",
                 "currency": currency,
                 "char_pos": char_pos,
-                "kw_distance": keyword_distance(context, keywords)
+                "kw_distance": keyword_distance(context, keywords),
+                "prior_period": prior
             })
 
     # ── label-collision guard ────────────────────────────────
@@ -569,10 +687,14 @@ def find_metric_candidates(
     # Within the same proximity bucket, confidence then distance decide.
     # Candidates whose window collided with a competing label lose the
     # proximity bucket regardless of their own distance.
+    # Prior-period candidates lose the proximity bucket the same way
+    # label collisions do — "PAT of ₹42,147 crore in FY 2023" sits
+    # closest to the label precisely BECAUSE it's the comparison figure.
     candidates.sort(key=lambda c: (
         0 if (
             c.get("kw_distance", 1_000_000) <= 25
             and not c.get("label_collision")
+            and not c.get("prior_period")
         ) else 1,
         confidence_rank.get(c["confidence"], 3),
         c.get("kw_distance", 1_000_000)
@@ -587,7 +709,8 @@ def find_metric_in_text(
     min_val: float = 0,
     max_val: float = 1e15,
     company: str | None = None,
-    competing_keywords: list | None = None
+    competing_keywords: list | None = None,
+    filing_year: str | None = None
 ) -> dict | None:
     """
     Main metric lookup. Returns a dict describing the best answer AND
@@ -607,7 +730,7 @@ def find_metric_in_text(
     """
     candidates = find_metric_candidates(
         text, keywords, min_val, max_val, company=company,
-        competing_keywords=competing_keywords
+        competing_keywords=competing_keywords, filing_year=filing_year
     )
 
     if not candidates:
@@ -719,12 +842,15 @@ def find_ratio_in_text(text: str, keywords: list) -> float | None:
 # (value/confidence/alternatives/needs_clarification) instead of a bare
 # float. main.py response building needs to account for this.
 
-def _extract_money_metrics(text: str, spec: dict, company: str | None) -> dict:
+def _extract_money_metrics(
+    text: str, spec: dict, company: str | None, year: str | None = None
+) -> dict:
     """Run find_metric_in_text for every money metric in `spec`
     ({name: {"keywords": [...], "min_val": float}}), wiring each metric's
     competing_keywords to the union of its NEIGHBOURS' keywords — the
     label-collision guard can only work if a metric knows what the other
-    labels on the same page look like."""
+    labels on the same page look like. `year` powers the prior-period
+    guard (comparison figures from last year demoted)."""
     out = {}
     for name, cfg in spec.items():
         competing = [
@@ -738,6 +864,7 @@ def _extract_money_metrics(text: str, spec: dict, company: str | None) -> dict:
             min_val=cfg.get("min_val", 0),
             company=company,
             competing_keywords=competing,
+            filing_year=year,
         )
     return out
 
@@ -764,8 +891,8 @@ BANK_MONEY_SPEC = {
 }
 
 
-def extract_bank(text: str, company: str | None = None) -> dict:
-    metrics = _extract_money_metrics(text, BANK_MONEY_SPEC, company)
+def extract_bank(text: str, company: str | None = None, year: str | None = None) -> dict:
+    metrics = _extract_money_metrics(text, BANK_MONEY_SPEC, company, year=year)
     metrics.update({
         "gross_npa_pct": find_ratio_in_text(text,
             ["gross npa", "gnpa"]),
@@ -808,8 +935,8 @@ IT_MONEY_SPEC = {
 }
 
 
-def extract_it(text: str, company: str | None = None) -> dict:
-    metrics = _extract_money_metrics(text, IT_MONEY_SPEC, company)
+def extract_it(text: str, company: str | None = None, year: str | None = None) -> dict:
+    metrics = _extract_money_metrics(text, IT_MONEY_SPEC, company, year=year)
     metrics.update({
         "ebit_margin": find_ratio_in_text(text,
             [("ebit margin", 3), ("operating margin", 3)]),
@@ -838,8 +965,8 @@ PHARMA_MONEY_SPEC = {
 }
 
 
-def extract_pharma(text: str, company: str | None = None) -> dict:
-    metrics = _extract_money_metrics(text, PHARMA_MONEY_SPEC, company)
+def extract_pharma(text: str, company: str | None = None, year: str | None = None) -> dict:
+    metrics = _extract_money_metrics(text, PHARMA_MONEY_SPEC, company, year=year)
     metrics.update({
         "ebitda_margin": find_ratio_in_text(text,
             ["ebitda margin"]),
@@ -869,8 +996,8 @@ ENERGY_MONEY_SPEC = {
 }
 
 
-def extract_energy(text: str, company: str | None = None) -> dict:
-    return _extract_money_metrics(text, ENERGY_MONEY_SPEC, company)
+def extract_energy(text: str, company: str | None = None, year: str | None = None) -> dict:
+    return _extract_money_metrics(text, ENERGY_MONEY_SPEC, company, year=year)
 
 
 MANUFACTURING_MONEY_SPEC = {
@@ -892,8 +1019,8 @@ MANUFACTURING_MONEY_SPEC = {
 }
 
 
-def extract_manufacturing(text: str, company: str | None = None) -> dict:
-    metrics = _extract_money_metrics(text, MANUFACTURING_MONEY_SPEC, company)
+def extract_manufacturing(text: str, company: str | None = None, year: str | None = None) -> dict:
+    metrics = _extract_money_metrics(text, MANUFACTURING_MONEY_SPEC, company, year=year)
     metrics.update({
         "ebitda_margin": find_ratio_in_text(text,
             ["ebitda margin"]),
@@ -926,8 +1053,8 @@ GENERAL_MONEY_SPEC = {
 }
 
 
-def extract_general(text: str, company: str | None = None) -> dict:
-    metrics = _extract_money_metrics(text, GENERAL_MONEY_SPEC, company)
+def extract_general(text: str, company: str | None = None, year: str | None = None) -> dict:
+    metrics = _extract_money_metrics(text, GENERAL_MONEY_SPEC, company, year=year)
     metrics.update({
         "eps": find_ratio_in_text(text,
             ["earnings per share", "diluted eps", "basic eps"]),
@@ -953,10 +1080,17 @@ def _metric_value(m):
     return None
 
 
-def _bank_violations(vals: dict) -> list:
-    """vals: {metric_name: float|None}. Returns a list of
-    (rule_name, ordered_suspect_metrics) — first suspect is the metric
-    most likely to be the wrong one for that rule."""
+def _currencies_comparable(curs: dict, a: str, b: str) -> bool:
+    """Cross-metric arithmetic only makes sense in one currency. Unknown
+    (None) currencies are allowed through — ratios don't carry one."""
+    ca, cb = curs.get(a), curs.get(b)
+    return ca is None or cb is None or ca == cb
+
+
+def _bank_violations(vals: dict, curs: dict) -> list:
+    """vals: {metric_name: float|None}, curs: {metric_name: currency}.
+    Returns a list of (rule_name, ordered_suspect_metrics) — first
+    suspect is the metric most likely to be the wrong one."""
     out = []
     ti, nii = vals.get("total_income"), vals.get("net_interest_income")
     pat, dep = vals.get("profit_after_tax"), vals.get("deposits")
@@ -964,11 +1098,15 @@ def _bank_violations(vals: dict) -> list:
     # NII is a component of total income — can never exceed it. When
     # violated, total_income is the usual culprit (its label collides
     # with neighbouring narrative figures more often than NII's does).
-    if ti is not None and nii is not None and ti < nii:
+    if ti is not None and nii is not None and \
+            _currencies_comparable(curs, "total_income", "net_interest_income") \
+            and ti < nii:
         out.append(("total_income >= net_interest_income",
                     ["total_income", "net_interest_income"]))
 
-    if pat is not None and ti is not None and pat >= ti:
+    if pat is not None and ti is not None and \
+            _currencies_comparable(curs, "profit_after_tax", "total_income") \
+            and pat >= ti:
         out.append(("profit_after_tax < total_income",
                     ["profit_after_tax", "total_income"]))
 
@@ -976,7 +1114,8 @@ def _bank_violations(vals: dict) -> list:
     # (HDFC FY25: 67,347/27,14,715 Cr ≈ 2.5%). A subsidiary's PAT
     # misattributed to the parent (real case: ₹1,125 Cr ≈ 0.04%) falls
     # far outside it.
-    if pat is not None and dep:
+    if pat is not None and dep and \
+            _currencies_comparable(curs, "profit_after_tax", "deposits"):
         ratio = pat / dep
         if not (0.001 <= ratio <= 0.10):
             out.append(("profit_after_tax within [0.1%, 10%] of deposits",
@@ -985,20 +1124,70 @@ def _bank_violations(vals: dict) -> list:
     return out
 
 
+def _it_violations(vals: dict, curs: dict) -> list:
+    """IT-sector accounting identities. Real case that motivated the
+    currency rule: TCS revenue extracted as $29.1B (the filing states
+    both) while net_income came out in ₹ — cross-metric arithmetic on
+    mixed currencies is meaningless, and the fix (promote the ₹ revenue
+    alternative) also makes the displayed metric set self-consistent."""
+    out = []
+    ni, rev = vals.get("net_income"), vals.get("revenue")
+    cash, ta = vals.get("cash"), vals.get("total_assets")
+
+    if ni is not None and rev is not None:
+        if not _currencies_comparable(curs, "net_income", "revenue"):
+            out.append(("net_income and revenue in the same currency",
+                        ["revenue", "net_income"]))
+        elif ni >= rev:
+            out.append(("net_income < revenue", ["net_income", "revenue"]))
+        # IT-services net margin band (TCS FY24 ≈ 19%) — catches
+        # order-of-magnitude misattributions, not small mispicks
+        elif not (0.03 <= ni / rev <= 0.40):
+            out.append(("net_income within [3%, 40%] of revenue",
+                        ["net_income", "revenue"]))
+
+    if cash is not None and ta is not None and \
+            _currencies_comparable(curs, "cash", "total_assets") and \
+            cash > ta:
+        out.append(("cash <= total_assets", ["cash", "total_assets"]))
+
+    return out
+
+
+SECTOR_VALIDATORS = {
+    "BANK": _bank_violations,
+    "IT": _it_violations,
+}
+
+
 def validate_bank_consistency(metrics: dict) -> dict:
-    """Check bank metrics against cross-metric rules; when a rule fails,
-    try promoting an alternative candidate of the suspect metric that
-    makes ALL rules pass. Promotions are capped at 'medium' confidence
-    and flagged needs_clarification — the fix is surfaced, not hidden.
-    Metrics that stay inconsistent are demoted + flagged instead."""
-    watched = ["total_income", "net_interest_income",
-               "profit_after_tax", "deposits"]
+    """Backward-compatible wrapper — the generic engine below now serves
+    every sector that has a rule set in SECTOR_VALIDATORS."""
+    return validate_consistency(metrics, "BANK")
+
+
+def validate_consistency(metrics: dict, sector: str) -> dict:
+    """Check extracted metrics against the sector's cross-metric rules;
+    when a rule fails, try promoting an alternative candidate of the
+    suspect metric that fixes it without introducing new violations.
+    Promotions are capped at 'medium' confidence and flagged
+    needs_clarification — the fix is surfaced, not hidden. Metrics that
+    stay inconsistent are demoted + flagged instead."""
+    violations_fn = SECTOR_VALIDATORS.get(sector)
+    if violations_fn is None:
+        return metrics
 
     def current_vals():
-        return {n: _metric_value(metrics.get(n)) for n in watched}
+        return {n: _metric_value(m) for n, m in metrics.items()}
+
+    def current_curs():
+        return {
+            n: (m.get("currency") if isinstance(m, dict) else None)
+            for n, m in metrics.items()
+        }
 
     for _pass in range(3):
-        violations = _bank_violations(current_vals())
+        violations = violations_fn(current_vals(), current_curs())
         if not violations:
             return metrics
 
@@ -1014,6 +1203,8 @@ def validate_bank_consistency(metrics: dict) -> dict:
                         continue
                     trial = current_vals()
                     trial[name] = alt_val
+                    trial_curs = current_curs()
+                    trial_curs[name] = alt.get("currency")
                     # An alternative qualifies if it fixes THIS rule
                     # without introducing any new violation. Requiring it
                     # to fix everything at once fails when several
@@ -1023,7 +1214,7 @@ def validate_bank_consistency(metrics: dict) -> dict:
                     # so nothing got promoted). One fix per pass, then
                     # re-evaluate; the outer loop converges.
                     before = {r for r, _ in violations}
-                    after = {r for r, _ in _bank_violations(trial)}
+                    after = {r for r, _ in violations_fn(trial, trial_curs)}
                     if rule_name in after or not after.issubset(before):
                         continue
                     # promote: this alternative satisfies every rule
@@ -1091,17 +1282,18 @@ SECTOR_EXTRACTORS = {
 }
 
 
-def extract_metrics(text: str, company: str | None = None) -> dict:
+def extract_metrics(
+    text: str, company: str | None = None, year: str | None = None
+) -> dict:
     sector = detect_sector(text)
     print(f"Detected sector: {sector}")
     extractor = SECTOR_EXTRACTORS.get(sector, extract_general)
-    raw = extractor(text, company=company)
+    raw = extractor(text, company=company, year=year)
     # filter out metrics where nothing was found at all (None);
     # metrics that WERE found but are low-confidence/ambiguous are
     # kept as-is (full dict shape) so the API layer can decide what to do
     metrics = {k: v for k, v in raw.items() if v is not None}
-    if sector == "BANK":
-        metrics = validate_bank_consistency(metrics)
+    metrics = validate_consistency(metrics, sector)
     return metrics
 
 

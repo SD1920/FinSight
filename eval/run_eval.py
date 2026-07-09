@@ -107,17 +107,32 @@ def main():
         company, year = filing["company"], filing["year"]
 
         # ── extraction accuracy ──
+        raw_path = Path(filing["file"])
+        file_path = raw_path if raw_path.is_absolute() else ROOT / raw_path
         if args.fast:
             extracted = fg.get_company_metrics(company).get(str(year), {})
+        elif not file_path.exists():
+            # filings referenced by absolute local path (large PDFs kept
+            # out of the repo) are skipped, not failed, on machines that
+            # don't have them
+            print(f"  SKIP extraction for {company} {year}: file not found "
+                  f"({filing['file']})")
+            extracted = None
         else:
-            parsed = parse_document(str(ROOT / filing["file"]), company, year)
+            parsed = parse_document(str(file_path), company, year)
             extracted = parsed["metrics"]
 
-        for key, truth in filing["metrics"].items():
-            grades.append((company, key, grade_metric(extracted.get(key), truth["value"])))
+        if extracted is not None:
+            for key, truth in filing["metrics"].items():
+                grades.append((company, key, grade_metric(extracted.get(key), truth["value"])))
+
+        # graph-dependent checks need the filing ingested locally
+        metrics_by_year = fg.get_company_metrics(company)
+        if not metrics_by_year:
+            print(f"  SKIP lookup/token/retrieval for {company}: not in stored graph")
+            continue
 
         # ── direct-lookup rate (zero LLM tokens) ──
-        metrics_by_year = fg.get_company_metrics(company)
         for q in filing.get("direct_questions", []):
             direct_total += 1
             if try_direct_metric_answer(q, company, metrics_by_year):

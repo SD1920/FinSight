@@ -1,16 +1,16 @@
 {
   "extraction": {
-    "top_correct": 8,
+    "top_correct": 13,
     "in_alternatives": 0,
-    "total": 8
+    "total": 13
   },
-  "token_reduction_pct": 67.0,
+  "token_reduction_pct": 71.2,
   "retrieval": {
-    "hits": 4,
-    "total": 4
+    "hits": 6,
+    "total": 6
   },
   "direct_lookup": {
-    "hits": 5,
-    "total": 5
+    "hits": 7,
+    "total": 7
   }
 }

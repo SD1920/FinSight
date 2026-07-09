@@ -110,6 +110,20 @@ export function ComparePage() {
 
   const companyLabels = result?.companies.map((c) => `${c.company} (${c.year})`) ?? [];
 
+  // different sectors extract different metric sets — when no metric is
+  // shared, the table is all-disjoint rows and reads like a bug unless
+  // explained
+  const disjointSectors =
+    !!result?.comparison &&
+    (result?.companies.length ?? 0) > 1 &&
+    Object.values(result.comparison).every((values) => {
+      const filled = result.companies.filter((c) => {
+        const v = values[`${c.company}__${c.year}`] ?? values[c.company];
+        return v !== null && v !== undefined;
+      });
+      return filled.length <= 1;
+    });
+
   return (
     <div className="page">
       <div className="page-header">
@@ -161,6 +175,14 @@ export function ComparePage() {
       {loading && <Spinner text="Running comparison…" />}
       {error && <Alert variant="error">{error}</Alert>}
       {result?.error && <Alert variant="warning">{result.error}</Alert>}
+
+      {disjointSectors && (
+        <Alert variant="info">
+          These filings are from different sectors, so their extracted
+          metric sets differ — each row shows whichever filing reports
+          that metric.
+        </Alert>
+      )}
 
       {result && result.comparison && (
         <div className="compare-table-wrap">

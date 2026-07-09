@@ -153,11 +153,11 @@ def parse_document(pdf_path: str, company: str, year: str) -> dict:
     # print() on Windows cp1252 consoles
     print("Sample:", text[:200].encode("ascii", "replace").decode("ascii"))
 
-    # NOTE: company is now passed through to extract_metrics so the
-    # entity-boundary detection in metrics_extractor.py can demote
-    # numbers found inside a bundled subsidiary's section instead of
-    # treating every match in the document as equally valid for `company`.
-    metrics = _attach_pages(extract_metrics(text, company=company), offsets)
+    # NOTE: company powers the entity-boundary detection (bundled
+    # subsidiaries demoted); year powers the prior-period guard
+    # (last year's comparison figures demoted).
+    metrics = _attach_pages(
+        extract_metrics(text, company=company, year=year), offsets)
     # metric dicts carry raw PDF context strings — ascii-safe for the same
     # cp1252 console reason as the sample print above
     print("Metrics found:", str(metrics).encode("ascii", "replace").decode("ascii"))

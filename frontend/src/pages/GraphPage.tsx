@@ -63,6 +63,7 @@ export function GraphPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showRelations, setShowRelations] = useState(false);
+  const [crossCompany, setCrossCompany] = useState(false);
 
   useEffect(() => {
     getCompanies()
@@ -83,13 +84,13 @@ export function GraphPage() {
     setLoading(true);
     setError(null);
     setGraph(null);
-    getGraph(selected)
+    getGraph(selected, crossCompany ? 'connected' : 'single')
       .then(setGraph)
       .catch((err) =>
         setError(err instanceof Error ? err.message : 'Failed to load graph')
       )
       .finally(() => setLoading(false));
-  }, [selected]);
+  }, [selected, crossCompany]);
 
   // deterministic force layout, computed synchronously — no animation
   // loop to babysit, positions are stable for a given payload
@@ -153,6 +154,15 @@ export function GraphPage() {
             <option key={c} value={c}>{c}</option>
           ))}
         </select>
+
+        <label className="graph-toolbar__toggle" title="Off: only this company's own subgraph. On: include shared entities and the other companies they connect to.">
+          <input
+            type="checkbox"
+            checked={crossCompany}
+            onChange={(e) => setCrossCompany(e.target.checked)}
+          />
+          show cross-company connections
+        </label>
 
         <label className="graph-toolbar__toggle" title="Relations are pattern-extracted from co-occurring mentions — experimental quality, shown on demand">
           <input

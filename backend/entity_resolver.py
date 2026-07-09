@@ -65,6 +65,8 @@ GENERIC_ENTITY_WORDS = {
     "value", "account", "accounts", "loss", "profit", "income",
     "statement", "balance", "sheet", "assets", "liabilities", "equity",
     "development", "rural", "national", "general", "audit", "risk",
+    "transactions", "finance", "today", "year", "years", "quarter",
+    "fiscal",
 }
 
 # Acronyms spaCy tags as ORG that are financial CONCEPTS, not

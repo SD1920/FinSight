@@ -395,12 +395,26 @@ class FinancialGraph:
 
         return result
 
-    def get_company_graph(self, company: str, max_entities: int = 40) -> dict:
+    def get_company_graph(
+        self,
+        company: str,
+        max_entities: int = 40,
+        scope: str = "single"
+    ) -> dict:
         """Returns this company's subgraph as JSON-safe data for the
         /graph/{company} endpoint — company, filings, and the strongest
         entities, plus typed entity-relation edges separated out.
 
-        Chunk nodes are excluded (794 text blobs tell a viewer nothing),
+        scope="single" (default): only nodes DIRECTLY linked to this
+        company (1 hop). Shared entities don't drag in other companies —
+        a TCS view stays a TCS view.
+        scope="connected": adds the 2nd hop, so entity-entity relation
+        edges and cross-company bridges (companies mentioning the same
+        entities) become visible.
+
+        Chunk nodes are excluded (text blobs tell a viewer nothing),
+        DATE/MONEY entities are excluded (numeric/time context, not
+        graph subjects — "today"/"the year" were rendering as nodes),
         junk entity names are filtered via is_quality_entity_name (also
         applied at parse time — this second pass covers graphs persisted
         before the filter existed), and entities are capped to the
@@ -413,11 +427,12 @@ class FinancialGraph:
         node_ids = {company}
         node_ids.update(self.G.neighbors(company))
 
-        # also pull in neighbors-of-neighbors one hop further, so
-        # entity-to-entity relation edges (e.g. Foxconn-Apple) show up
-        # even though Foxconn isn't directly linked to the company node
-        for n in list(node_ids):
-            node_ids.update(self.G.neighbors(n))
+        if scope == "connected":
+            # neighbors-of-neighbors one hop further, so entity-to-entity
+            # relation edges (e.g. Foxconn-Apple) and cross-company
+            # bridges show up
+            for n in list(node_ids):
+                node_ids.update(self.G.neighbors(n))
 
         kept = set()
         entity_candidates = []
@@ -427,12 +442,16 @@ class FinancialGraph:
             if ntype == "chunk":
                 continue
             if ntype == "entity":
+                if data.get("label") in ("DATE", "MONEY"):
+                    continue
                 display = data.get("text") or str(n).replace("ORG_", "")
                 if not is_quality_entity_name(display, data.get("label", "ORG")):
                     continue
                 entity_candidates.append((self.G.degree(n), n))
                 continue
-            kept.add(n)  # company / filing nodes always kept
+            if ntype == "company" and scope == "single" and n != company:
+                continue  # single scope: never show other companies
+            kept.add(n)  # this company / filing nodes always kept
 
         entity_candidates.sort(reverse=True)
         kept.update(n for _, n in entity_candidates[:max_entities])

@@ -76,6 +76,22 @@ def test_friendly_reason_formats():
     assert r2 == "Groq call failed: ValueError"
 
 
+def test_ask_prompt_pins_discipline_rules():
+    p = llm.build_ask_prompt("What was the revenue?", "ctx")
+    assert "NEVER perform arithmetic" in p
+    assert "Not available in filing." in p
+    assert "never invent them" in p
+    # rules sit AFTER the question (last-instruction position)
+    assert p.index("Rules (follow ALL of them):") > p.index("Question:")
+
+
+def test_ask_prompt_injects_calc_reminder_on_calc_intent():
+    p = llm.build_ask_prompt("Calculate the revenue growth %", "ctx")
+    assert "Do NOT compute" in p
+    p2 = llm.build_ask_prompt("What was the revenue?", "ctx")
+    assert "Do NOT compute" not in p2
+
+
 def test_is_unavailable_message():
     mode_c = llm.MODE_C_MESSAGE.format(backend="groq", reason="quota")
     assert llm.is_unavailable_message(mode_c) is True

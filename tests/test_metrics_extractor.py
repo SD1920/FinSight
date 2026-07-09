@@ -224,6 +224,104 @@ def test_validator_flags_unresolvable_inconsistency():
     assert out["total_income"]["confidence"] in ("medium", "low")
 
 
+# ── round-5 fixes: prior-year guard, table-row pattern, IT validator ──
+
+from backend.metrics_extractor import validate_consistency
+
+# real TCS FY24 sentence shape: FY24 figure and FY23 comparison in one
+# sentence — the FY23 number sits CLOSER to the "PAT" label
+PRIOR_YEAR_TEXT = """
+Profit after tax attributable to shareholders for FY 2024 was ₹ 45,908
+crore registering a growth of 8.9 percent over the PAT of ₹ 42,147 crore
+in FY 2023.
+"""
+
+
+def test_prior_year_guard_picks_filing_year_figure():
+    m = find_metric_in_text(
+        PRIOR_YEAR_TEXT,
+        ["profit after tax", "PAT", "net profit"],
+        min_val=100_000,
+        filing_year="2024",
+    )
+    assert m["value"] == 45_908 * 10_000_000
+
+
+def test_without_filing_year_prior_figure_wins_proximity():
+    # documents WHY the guard exists: without it, proximity ranking picks
+    # the FY23 comparison figure
+    m = find_metric_in_text(
+        PRIOR_YEAR_TEXT,
+        ["profit after tax", "PAT", "net profit"],
+        min_val=100_000,
+    )
+    assert m["value"] == 42_147 * 10_000_000
+
+
+TABLE_ROW_TEXT = """
+Consolidated Balance Sheet (₹ crore)
+Cash and cash equivalents 8(c) 9,016 7,123
+Other balances with banks 8(d) 4,270 3,909
+"""
+
+
+def test_table_row_pattern_reads_bare_statement_numbers():
+    m = find_metric_in_text(
+        TABLE_ROW_TEXT,
+        ["cash and cash equivalents", "cash and bank"],
+        min_val=100_000,
+        filing_year="2024",
+    )
+    assert m["value"] == 9_016 * 10_000_000
+    assert m["confidence"] == "low"          # implied unit — never trusted outright
+    assert m["needs_clarification"] is True
+
+
+def test_it_validator_fixes_currency_mismatch():
+    # real TCS case: revenue extracted as $29.1B (filing states both),
+    # net_income in ₹ — the INR revenue alternative must be promoted
+    metrics = {
+        "revenue": {
+            "value": 29.1e9, "confidence": "high", "currency": "USD",
+            "alternatives": [
+                {"value": 2_40_893 * 1e7, "context": "consolidated revenue",
+                 "confidence": "medium", "source": "regex",
+                 "currency": "INR", "char_pos": 5},
+            ],
+            "needs_clarification": False,
+        },
+        "net_income": {
+            "value": 45_908 * 1e7, "confidence": "medium",
+            "currency": "INR", "alternatives": [],
+            "needs_clarification": False,
+        },
+    }
+    out = validate_consistency(metrics, "IT")
+    assert out["revenue"]["value"] == 2_40_893 * 1e7
+    assert out["revenue"]["currency"] == "INR"
+    assert "validator_note" in out["revenue"]
+
+
+def test_it_validator_flags_impossible_margin():
+    metrics = {
+        "revenue": {"value": 100 * 1e7, "confidence": "high",
+                    "currency": "INR", "alternatives": [],
+                    "needs_clarification": False},
+        "net_income": {"value": 90 * 1e7, "confidence": "high",
+                       "currency": "INR", "alternatives": [],
+                       "needs_clarification": False},
+    }
+    out = validate_consistency(metrics, "IT")  # 90% net margin: absurd
+    assert out["net_income"]["needs_clarification"] is True
+
+
+def test_validator_unknown_sector_is_noop():
+    metrics = {"revenue": {"value": 1e12, "confidence": "high",
+                           "currency": "INR", "alternatives": [],
+                           "needs_clarification": False}}
+    assert validate_consistency(metrics, "PHARMA") == metrics
+
+
 def test_validator_no_op_when_consistent():
     metrics = {
         "total_income": {"value": 4_00_000 * 1e7, "confidence": "high",

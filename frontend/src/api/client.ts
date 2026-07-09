@@ -121,6 +121,11 @@ export async function getCompanies(): Promise<CompaniesResponse> {
 
 // ─── Graph ────────────────────────────────────────────────────────────────────
 
-export async function getGraph(company: string): Promise<GraphResponse> {
-  return request<GraphResponse>(`/graph/${encodeURIComponent(company)}`);
+export async function getGraph(
+  company: string,
+  scope: 'single' | 'connected' = 'single'
+): Promise<GraphResponse> {
+  return request<GraphResponse>(
+    `/graph/${encodeURIComponent(company)}?scope=${scope}`
+  );
 }
