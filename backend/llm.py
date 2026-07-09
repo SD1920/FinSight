@@ -21,6 +21,8 @@ import re
 import requests
 from dotenv import load_dotenv
 
+from backend.entity_resolver import format_metric_value
+
 load_dotenv()
 
 LLM_BACKEND = os.getenv("LLM_BACKEND", "ollama").strip().lower()
@@ -152,6 +154,9 @@ Rules:
 - Use only facts explicitly present in the context.
 - Do not use external knowledge.
 - Do not infer or speculate.
+- Do NOT perform arithmetic or derive values that are not explicitly
+  stated. If the question requires a calculation, list the stated input
+  figures and reply: "Derived value not stated in filing."
 - If the answer is not present, reply: "Not available in filing."
 
 Context:
@@ -166,18 +171,13 @@ Answer:"""
 
 
 def generate_report(company: str, year: str, metrics: dict, context: str) -> str:
-    def fmt(val):
-        if val is None:
-            return "N/A"
-        if val >= 1_000_000_000:
-            return f"${val/1_000_000_000:.1f}B"
-        if val >= 1_000_000:
-            return f"${val/1_000_000:.1f}M"
-        return f"${val:.2f}"
-
+    # metrics arrive in raw extractor shape (dicts for money with a
+    # currency tag, bare floats for ratios) — format_metric_value renders
+    # ₹ Cr / $B / % correctly so the narrative never shows "$1.33" for a
+    # 1.33% NPA or dollars for an INR filing
     metrics_str = "\n".join(
         [
-            f"- {k.replace('_', ' ').title()}: {fmt(v)}"
+            f"- {k.replace('_', ' ').title()}: {format_metric_value(k, v)}"
             for k, v in metrics.items()
         ]
     )
@@ -204,6 +204,8 @@ Write a report with these sections:
 Rules:
 - Use ONLY facts explicitly present in the metrics or context.
 - Do NOT infer, assume, speculate, or use external knowledge.
+- Do NOT perform arithmetic or derive values not explicitly stated.
+- Quote metric values EXACTLY as given above (same currency and unit).
 - Every claim must be traceable to the provided context.
 - If evidence for a section is missing, write: "Not available in filing."
 - Do not mention products, initiatives, risks, strategies, or events unless explicitly stated in the context.
@@ -220,17 +222,14 @@ def compare_companies(
 
     lines = []
 
+    # metric_data values arrive pre-formatted as display strings
+    # (main.py runs format_metric_value before calling) — currency and
+    # ratio handling happens there, in one place
     for company, years in metric_data.items():
         for year, val in years.items():
-            if val is None:
+            if val is None or val == "N/A":
                 continue
-
-            if val >= 1_000_000_000:
-                value = f"${val/1_000_000_000:.1f}B"
-            else:
-                value = f"${val/1_000_000:.1f}M"
-
-            lines.append(f"{company} ({year}): {value}")
+            lines.append(f"{company} ({year}): {val}")
 
     data_str = "\n".join(lines)
 

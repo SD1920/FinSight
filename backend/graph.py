@@ -1,14 +1,20 @@
 # backend/graph.py
 
 import json
+import re
 from pathlib import Path
 
 import chromadb
 import networkx as nx
+from rank_bm25 import BM25Okapi
 from sentence_transformers import SentenceTransformer
 
 from backend.entity_resolver import resolve_entity
 from backend.relation_extractor import extract_relations
+
+
+def _bm25_tokenize(text: str) -> list:
+    return re.findall(r"[a-z0-9]+", text.lower())
 
 RELATION_TYPE_BY_LABEL = {
     "ORG": "MENTIONS_ORG",
@@ -28,6 +34,13 @@ class FinancialGraph:
         self.embedder = SentenceTransformer("all-MiniLM-L6-v2")
         self.chroma = chromadb.PersistentClient(path="data/chroma")
         self.collection = self.chroma.get_or_create_collection("finsight")
+
+        # Lexical index (hybrid retrieval). Dense embeddings miss exact
+        # lexical queries — proper nouns ("Parivartan"), figures ("97%"),
+        # counts ("9,455 branches") — which is exactly what filings get
+        # asked about. BM25 covers those; RRF fuses both rankings.
+        self._bm25 = None
+        self._bm25_ids: list = []
 
     def add_document(self, parsed: dict, use_llm_fallback: bool = True):
         company = parsed["company"]
@@ -184,10 +197,24 @@ class FinancialGraph:
                     metadatas=metadatas[i:i + batch_size]
                 )
 
+        self._rebuild_bm25()
+
         print(
             f"Graph: {self.G.number_of_nodes()} nodes, "
             f"{self.G.number_of_edges()} edges"
         )
+
+    def _rebuild_bm25(self):
+        """(Re)build the BM25 index over every chunk node. Wholesale
+        rebuild is cheap (~1-2s per few thousand chunks) and guaranteed
+        consistent with the graph — no incremental-index bookkeeping."""
+        ids, corpus = [], []
+        for node, data in self.G.nodes(data=True):
+            if data.get("type") == "chunk":
+                ids.append(node)
+                corpus.append(_bm25_tokenize(data.get("text", "")))
+        self._bm25_ids = ids
+        self._bm25 = BM25Okapi(corpus) if corpus else None
 
     def get_company_metrics(self, company: str) -> dict:
         metrics_by_year = {}
@@ -225,13 +252,21 @@ class FinancialGraph:
         self,
         question: str,
         company: str = None,
-        top_k: int = 3
+        top_k: int = 5
     ) -> list:
-        """Returns list of {"text", "company", "year", "page"} dicts —
-        page provenance travels with every retrieved chunk so answers
-        can cite where they came from. page is None when unknown (chunks
-        indexed before pages were tracked)."""
+        """Hybrid retrieval: dense (Chroma/MiniLM) and lexical (BM25)
+        rankings fused with Reciprocal Rank Fusion, top_k results.
+        Dense embeddings catch paraphrases; BM25 catches exact tokens
+        (proper nouns, figures, counts) that embeddings blur — confirmed
+        on a real filing where "9,455 branches" / "Parivartan" /
+        "97%" were all present but never retrieved dense-only.
 
+        Returns list of {"text", "company", "year", "page"} dicts —
+        page provenance travels with every retrieved chunk so answers
+        can cite where they came from."""
+
+        # ── dense ranking (Chroma ids == graph chunk-node ids) ──
+        dense_ids = []
         try:
             q_embedding = self.embedder.encode([question]).tolist()[0]
 
@@ -239,26 +274,54 @@ class FinancialGraph:
 
             results = self.collection.query(
                 query_embeddings=[q_embedding],
-                n_results=top_k,
+                n_results=10,
                 where=where
             )
 
-            if results and results.get("documents") and results["documents"][0]:
-                docs = results["documents"][0]
-                metas = (results.get("metadatas") or [[]])[0]
-                out = []
-                for i, doc in enumerate(docs):
-                    meta = metas[i] if i < len(metas) else {}
-                    out.append({
-                        "text": doc,
-                        "company": meta.get("company"),
-                        "year": meta.get("year"),
-                        "page": meta.get("page") or None
-                    })
-                return out
+            if results and results.get("ids") and results["ids"][0]:
+                dense_ids = list(results["ids"][0])
 
         except Exception as e:
             print("Chroma query failed:", e)
+
+        # ── lexical ranking (BM25 over the same chunk nodes) ──
+        bm25_ids = []
+        if self._bm25 is not None and self._bm25_ids:
+            scores = self._bm25.get_scores(_bm25_tokenize(question))
+            ranked = sorted(
+                zip(self._bm25_ids, scores), key=lambda x: -x[1]
+            )
+            for cid, score in ranked:
+                if score <= 0 or len(bm25_ids) >= 10:
+                    break
+                if company:
+                    node = self.G.nodes[cid] if self.G.has_node(cid) else {}
+                    if str(node.get("company", "")).lower() != company.lower():
+                        continue
+                bm25_ids.append(cid)
+
+        # ── Reciprocal Rank Fusion: score = Σ 1/(60 + rank) ──
+        fused = {}
+        for rank, cid in enumerate(dense_ids):
+            fused[cid] = fused.get(cid, 0.0) + 1.0 / (60 + rank)
+        for rank, cid in enumerate(bm25_ids):
+            fused[cid] = fused.get(cid, 0.0) + 1.0 / (60 + rank)
+
+        top_ids = sorted(fused, key=fused.get, reverse=True)[:top_k]
+
+        out = []
+        for cid in top_ids:
+            if not self.G.has_node(cid):
+                continue
+            data = self.G.nodes[cid]
+            out.append({
+                "text": data.get("text"),
+                "company": data.get("company"),
+                "year": data.get("year"),
+                "page": data.get("page") or None
+            })
+        if out:
+            return out
 
         # ===== Fallback keyword search =====
         stopwords = {
@@ -332,11 +395,18 @@ class FinancialGraph:
 
         return result
 
-    def get_company_graph(self, company: str) -> dict:
+    def get_company_graph(self, company: str, max_entities: int = 40) -> dict:
         """Returns this company's subgraph as JSON-safe data for the
-        /graph/{company} demo endpoint — nodes the company connects to
-        (filings, entities) plus all edges among them, with typed
-        entity-relation edges separated out for visibility."""
+        /graph/{company} endpoint — company, filings, and the strongest
+        entities, plus typed entity-relation edges separated out.
+
+        Chunk nodes are excluded (794 text blobs tell a viewer nothing),
+        junk entity names are filtered via is_quality_entity_name (also
+        applied at parse time — this second pass covers graphs persisted
+        before the filter existed), and entities are capped to the
+        `max_entities` highest-degree ones so the view stays readable."""
+        from backend.entity_resolver import is_quality_entity_name
+
         if not self.G.has_node(company):
             return {"company": company, "found": False}
 
@@ -349,11 +419,33 @@ class FinancialGraph:
         for n in list(node_ids):
             node_ids.update(self.G.neighbors(n))
 
+        kept = set()
+        entity_candidates = []
+        for n in node_ids:
+            data = self.G.nodes[n]
+            ntype = data.get("type")
+            if ntype == "chunk":
+                continue
+            if ntype == "entity":
+                display = data.get("text") or str(n).replace("ORG_", "")
+                if not is_quality_entity_name(display, data.get("label", "ORG")):
+                    continue
+                entity_candidates.append((self.G.degree(n), n))
+                continue
+            kept.add(n)  # company / filing nodes always kept
+
+        entity_candidates.sort(reverse=True)
+        kept.update(n for _, n in entity_candidates[:max_entities])
+        node_ids = kept
+
         nodes = []
         for n in node_ids:
             data = dict(self.G.nodes[n])
-            data.pop("text", None)  # skip full chunk text, too noisy for this view
+            # filings carry the full extracted-metrics payload
+            # (alternatives, contexts) — irrelevant for the graph view
+            data.pop("metrics", None)
             data["id"] = n
+            data["degree"] = self.G.degree(n)
             nodes.append(data)
 
         edges = []
@@ -410,6 +502,7 @@ class FinancialGraph:
             data = json.load(f)
 
         self.G = nx.node_link_graph(data)
+        self._rebuild_bm25()
 
         print(
             f"Graph loaded: "

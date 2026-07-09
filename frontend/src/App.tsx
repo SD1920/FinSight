@@ -5,6 +5,7 @@ import { ReportPage } from './pages/ReportPage';
 import { AskPage } from './pages/AskPage';
 import { ComparePage } from './pages/ComparePage';
 import { CompaniesPage } from './pages/CompaniesPage';
+import { GraphPage } from './pages/GraphPage';
 
 export function App() {
   return (
@@ -17,6 +18,7 @@ export function App() {
           <Route path="/ask" element={<AskPage />} />
           <Route path="/compare" element={<ComparePage />} />
           <Route path="/companies" element={<CompaniesPage />} />
+          <Route path="/graph" element={<GraphPage />} />
         </Routes>
       </AppLayout>
     </BrowserRouter>

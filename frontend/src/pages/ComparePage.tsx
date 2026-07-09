@@ -11,14 +11,47 @@ interface Entry {
   year: string;
 }
 
-function formatValue(v: MetricValue): string {
-  if (v === null || v === undefined) return '—';
-  if (typeof v === 'number') {
-    if (Math.abs(v) >= 1_000_000_000) return `$${(v / 1_000_000_000).toFixed(2)}B`;
-    if (Math.abs(v) >= 1_000_000) return `$${(v / 1_000_000).toFixed(2)}M`;
-    return v.toFixed(2);
+// mirror of backend entity_resolver.format_metric_value — same
+// percent/bare/currency conventions as MetricCard so Compare cells and
+// Report cards render identical strings for the same number
+const PERCENT_KEYS = new Set([
+  'casa_ratio',
+  'capital_adequacy',
+  'attrition',
+  'ebit_margin',
+  'ebitda_margin',
+]);
+const BARE_KEYS = new Set(['de_ratio', 'eps']);
+
+function formatMoney(v: number, currency?: string | null): string {
+  if (currency === 'INR') {
+    const crore = v / 1e7;
+    if (Math.abs(crore) >= 1e5) return `₹${(crore / 1e5).toFixed(2)} Lakh Cr`;
+    return `₹${crore.toLocaleString('en-IN', {
+      minimumFractionDigits: 1,
+      maximumFractionDigits: 1,
+    })} Cr`;
   }
-  if (typeof v === 'object') return formatValue(v.value as MetricValue);
+  if (Math.abs(v) >= 1_000_000_000) return `$${(v / 1_000_000_000).toFixed(2)}B`;
+  if (Math.abs(v) >= 1_000_000) return `$${(v / 1_000_000).toFixed(2)}M`;
+  return v.toFixed(2);
+}
+
+function formatValue(metricKey: string, v: MetricValue): string {
+  if (v === null || v === undefined) return '—';
+  if (typeof v === 'object') {
+    const inner = v.value;
+    if (inner === null || inner === undefined) return '—';
+    if (typeof inner !== 'number') return String(inner);
+    if (metricKey.endsWith('_pct') || PERCENT_KEYS.has(metricKey)) return `${inner}%`;
+    if (BARE_KEYS.has(metricKey)) return String(inner);
+    return formatMoney(inner, v.currency);
+  }
+  if (typeof v === 'number') {
+    if (metricKey.endsWith('_pct') || PERCENT_KEYS.has(metricKey)) return `${v}%`;
+    if (BARE_KEYS.has(metricKey)) return String(v);
+    return formatMoney(v);
+  }
   return String(v);
 }
 
@@ -150,7 +183,7 @@ export function ComparePage() {
                     const conf = getConfidence(v);
                     return (
                       <td key={key} className={`compare-table__cell ${conf === 'low' ? 'compare-table__cell--low' : ''}`}>
-                        <span className="compare-table__val">{formatValue(v)}</span>
+                        <span className="compare-table__val">{formatValue(metric, v)}</span>
                         {conf && <ConfidenceBadge confidence={conf} size="sm" />}
                       </td>
                     );

@@ -5,6 +5,7 @@ import {
   MessageSquare,
   GitCompare,
   Building2,
+  Network,
 } from 'lucide-react';
 
 const navItems = [
@@ -13,6 +14,7 @@ const navItems = [
   { to: '/ask', label: 'Ask', icon: <MessageSquare size={18} /> },
   { to: '/compare', label: 'Compare', icon: <GitCompare size={18} /> },
   { to: '/companies', label: 'Companies', icon: <Building2 size={18} /> },
+  { to: '/graph', label: 'Graph', icon: <Network size={18} /> },
 ];
 
 export function AppLayout({ children }: { children: React.ReactNode }) {

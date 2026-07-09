@@ -314,7 +314,8 @@ def find_metric_candidates(
     min_val: float = 0,
     max_val: float = 1e15,
     context_window: int = 150,
-    company: str | None = None
+    company: str | None = None,
+    competing_keywords: list | None = None
 ) -> list:
     """
     Scan the document for ALL plausible matches of a metric near the
@@ -540,6 +541,24 @@ def find_metric_candidates(
                 "kw_distance": keyword_distance(context, keywords)
             })
 
+    # ── label-collision guard ────────────────────────────────
+    # A backward context window can contain ANOTHER metric's label
+    # sitting CLOSER to the number than this metric's own keyword
+    # ("Total Income … Net Profit increased … to ₹67,347.4 crore" —
+    # matched keyword "total income", but the number belongs to "net
+    # profit"). When a competing label is nearer, the number is almost
+    # certainly the competitor's: demote and strip the proximity
+    # privilege so a clean candidate elsewhere outranks it. Short
+    # competitor tokens ("PAT", "car") are excluded — substring rfind
+    # would hit inside unrelated words.
+    if competing_keywords:
+        comp = [k for k in competing_keywords if len(k) >= 5]
+        for c in candidates:
+            comp_dist = keyword_distance(c["context"], comp)
+            if comp_dist < c.get("kw_distance", 1_000_000):
+                c["label_collision"] = True
+                c["confidence"] = demote_confidence(c["confidence"])
+
     confidence_rank = {"high": 0, "medium": 1, "low": 2}
     # Ranking: a keyword sitting DIRECTLY before the number (<=25 chars,
     # i.e. "Total Deposits ₹27,14,714.9 crore") is stronger evidence that
@@ -548,8 +567,13 @@ def find_metric_candidates(
     # "net sales") boost neighbouring items' numbers, so confidence alone
     # picked wrong values (measured 0/6 top-candidate on a real filing).
     # Within the same proximity bucket, confidence then distance decide.
+    # Candidates whose window collided with a competing label lose the
+    # proximity bucket regardless of their own distance.
     candidates.sort(key=lambda c: (
-        0 if c.get("kw_distance", 1_000_000) <= 25 else 1,
+        0 if (
+            c.get("kw_distance", 1_000_000) <= 25
+            and not c.get("label_collision")
+        ) else 1,
         confidence_rank.get(c["confidence"], 3),
         c.get("kw_distance", 1_000_000)
     ))
@@ -562,7 +586,8 @@ def find_metric_in_text(
     keywords: list,
     min_val: float = 0,
     max_val: float = 1e15,
-    company: str | None = None
+    company: str | None = None,
+    competing_keywords: list | None = None
 ) -> dict | None:
     """
     Main metric lookup. Returns a dict describing the best answer AND
@@ -581,7 +606,8 @@ def find_metric_in_text(
     competing equally with the actual target company's figures.
     """
     candidates = find_metric_candidates(
-        text, keywords, min_val, max_val, company=company
+        text, keywords, min_val, max_val, company=company,
+        competing_keywords=competing_keywords
     )
 
     if not candidates:
@@ -617,22 +643,41 @@ def find_metric_in_text(
     }
 
 
+# Hedge words that precede a percentage which is NOT a stated headline
+# ratio ("Over 50 per cent are opting for additional products", "more
+# than 97% of transactions"). Real headline ratios are stated bare:
+# "CASA Deposits accounted for 34.8 per cent", "GNPA stood at 1.33%".
+# Confirmed on a real filing: the hedged "Over 50 per cent" outvoted the
+# true CASA figure before this guard existed.
+RATIO_HEDGE_WORDS = re.compile(
+    r"(?:over|more\s+than|up\s+to|nearly|about|around|at\s+least|almost)\s*$"
+)
+
+
 def find_ratio_in_text(text: str, keywords: list) -> float | None:
     """Find percentage/ratio values near keywords. Scans the same range
     as the money pass — the old 100k-char cap silently missed ratios
     stated in highlight pages past that point (confirmed on a real
     filing: the correct capital-adequacy figure sat at ~char 130k while
-    an unrelated early '%' matched instead)."""
+    an unrelated early '%' matched instead).
+
+    `keywords` items are either "keyword" (vote weight 1) or
+    ("keyword", weight). Weighting exists because bare fallback keywords
+    ("casa") match narrative mentions that pair with unrelated
+    percentages, while specific phrasings ("casa deposits accounted
+    for") almost always sit next to the true figure — the specific
+    match must be able to outvote several junk generic matches."""
     text_lower = text[:600_000].lower()
-    votes = []
-    for kw in keywords:
+    votes = []  # (value, weight)
+    for kw_spec in keywords:
+        kw, weight = kw_spec if isinstance(kw_spec, tuple) else (kw_spec, 1)
         # word-boundary match over ALL occurrences: substring find() let
         # short keywords hit inside other words ("car" matched "card" and
         # returned a random early percentage on a real filing), and the
         # first occurrence of a keyword often has no % nearby at all
         pattern = r"\b" + re.escape(kw.lower()) + r"\b"
         for m in list(re.finditer(pattern, text_lower))[:20]:
-            snippet = text_lower[m.start():m.start() + 200]
+            snippet = text_lower[m.start():m.start() + 120]
             # Indian filings state ratios as "19.6%", "19.6 per cent" AND
             # in table form "ratio (%) 1.33" (number AFTER the % sign) —
             # counting every form lets the repeated true value outvote a
@@ -640,28 +685,33 @@ def find_ratio_in_text(text: str, keywords: list) -> float | None:
             pct = re.search(r"(\d+\.?\d*)\s*(?:%|per\s?cent\b|percent\b)", snippet)
             if not pct:
                 pct = re.search(r"\(%\)\s*(\d+\.?\d*)", snippet)
-            if pct:
-                try:
-                    votes.append(float(pct.group(1)))
-                except ValueError:
-                    continue
-    # NOTE: all keywords vote (no early break) — for ratios the keyword
-    # list is true synonyms ("gross npa"/"gnpa"), and the synonym
-    # occurrences are exactly what outvotes a scrambled one-off
+            if not pct:
+                continue
+            # skip hedged percentages — "over 50 per cent [do X]" is a
+            # behavioural stat, not the metric's stated value
+            preceding = snippet[max(0, pct.start() - 12):pct.start()]
+            if RATIO_HEDGE_WORDS.search(preceding):
+                continue
+            try:
+                votes.append((float(pct.group(1)), weight))
+            except ValueError:
+                continue
+    # NOTE: all keywords vote (no early break) — synonym occurrences are
+    # exactly what outvotes a scrambled one-off
 
     if not votes:
         return None
 
-    # Majority vote across occurrences: filings state their headline
-    # ratios several times, while a layout-scrambled infographic page
-    # (real case: 'capital adequacy ratio' immediately followed by the
-    # return-on-assets figure after PDF text extraction) produces a
-    # one-off wrong pairing. The repeated value is the trustworthy one;
-    # ties fall back to first-seen order.
+    # Weighted majority vote across occurrences: filings state their
+    # headline ratios several times, while a layout-scrambled infographic
+    # page produces a one-off wrong pairing. The repeated/specific value
+    # is the trustworthy one; ties fall back to first-seen order.
     counts = {}
-    for v in votes:
-        counts[v] = counts.get(v, 0) + 1
-    return max(votes, key=lambda v: (counts[v], -votes.index(v)))
+    first_seen = {}
+    for i, (v, w) in enumerate(votes):
+        counts[v] = counts.get(v, 0) + w
+        first_seen.setdefault(v, i)
+    return max(counts, key=lambda v: (counts[v], -first_seen[v]))
 
 
 # ── sector-specific extractors ────────────────────────────────
@@ -669,154 +719,364 @@ def find_ratio_in_text(text: str, keywords: list) -> float | None:
 # (value/confidence/alternatives/needs_clarification) instead of a bare
 # float. main.py response building needs to account for this.
 
+def _extract_money_metrics(text: str, spec: dict, company: str | None) -> dict:
+    """Run find_metric_in_text for every money metric in `spec`
+    ({name: {"keywords": [...], "min_val": float}}), wiring each metric's
+    competing_keywords to the union of its NEIGHBOURS' keywords — the
+    label-collision guard can only work if a metric knows what the other
+    labels on the same page look like."""
+    out = {}
+    for name, cfg in spec.items():
+        competing = [
+            kw
+            for other, ocfg in spec.items() if other != name
+            for kw in ocfg["keywords"]
+        ]
+        out[name] = find_metric_in_text(
+            text,
+            cfg["keywords"],
+            min_val=cfg.get("min_val", 0),
+            company=company,
+            competing_keywords=competing,
+        )
+    return out
+
+
+BANK_MONEY_SPEC = {
+    "total_income": {
+        "keywords": ["total income", "net revenue", "total revenue"],
+        "min_val": 1_000_000},
+    "net_interest_income": {
+        "keywords": ["net interest income", "NII"],
+        "min_val": 1_000_000},
+    "profit_after_tax": {
+        "keywords": ["profit after tax", "PAT", "net profit"],
+        "min_val": 100_000},
+    "total_assets": {
+        "keywords": ["total assets", "balance sheet size"],
+        "min_val": 1_000_000},
+    "advances": {
+        "keywords": ["total advances", "gross advances", "loan book"],
+        "min_val": 1_000_000},
+    "deposits": {
+        "keywords": ["total deposits"],
+        "min_val": 1_000_000},
+}
+
+
 def extract_bank(text: str, company: str | None = None) -> dict:
-    return {
-        "total_income": find_metric_in_text(text,
-            ["total income", "net revenue", "total revenue"],
-            min_val=1_000_000, company=company),
-        "net_interest_income": find_metric_in_text(text,
-            ["net interest income", "NII"],
-            min_val=1_000_000, company=company),
-        "profit_after_tax": find_metric_in_text(text,
-            ["profit after tax", "PAT", "net profit"],
-            min_val=100_000, company=company),
-        "total_assets": find_metric_in_text(text,
-            ["total assets", "balance sheet size"],
-            min_val=1_000_000, company=company),
-        "advances": find_metric_in_text(text,
-            ["total advances", "gross advances", "loan book"],
-            min_val=1_000_000, company=company),
-        "deposits": find_metric_in_text(text,
-            ["total deposits"],
-            min_val=1_000_000, company=company),
+    metrics = _extract_money_metrics(text, BANK_MONEY_SPEC, company)
+    metrics.update({
         "gross_npa_pct": find_ratio_in_text(text,
             ["gross npa", "gnpa"]),
         "net_npa_pct": find_ratio_in_text(text,
             ["net npa", "nnpa"]),
-        "casa_ratio": find_ratio_in_text(text,
-            ["casa ratio", "casa"]),
-        "capital_adequacy": find_ratio_in_text(text,
-            ["capital adequacy", "crar", "car"]),
-    }
+        # weighted: filings rarely say "CASA ratio" — the true figure is
+        # phrased "CASA Deposits accounted for 34.8 per cent" while bare
+        # "CASA" narrative mentions pair with unrelated percentages
+        "casa_ratio": find_ratio_in_text(text, [
+            ("casa ratio", 3),
+            ("casa deposits accounted for", 3),
+            ("casa deposits", 2),
+            ("casa", 1),
+        ]),
+        "capital_adequacy": find_ratio_in_text(text, [
+            ("capital adequacy", 3),
+            ("crar", 3),
+            ("car", 1),
+        ]),
+    })
+    return metrics
+
+
+IT_MONEY_SPEC = {
+    "revenue": {
+        "keywords": ["revenue from operations", "total revenue", "net revenue", "consolidated revenue"],
+        "min_val": 1_000_000},
+    "net_income": {
+        "keywords": ["profit after tax", "PAT", "net income", "net profit"],
+        "min_val": 100_000},
+    "operating_income": {
+        "keywords": ["operating income", "EBIT", "income from operations"],
+        "min_val": 100_000},
+    "cash": {
+        "keywords": ["cash and cash equivalents", "cash and bank"],
+        "min_val": 100_000},
+    "total_assets": {
+        "keywords": ["total assets"],
+        "min_val": 1_000_000},
+}
 
 
 def extract_it(text: str, company: str | None = None) -> dict:
-    return {
-        "revenue": find_metric_in_text(text,
-            ["revenue from operations", "total revenue", "net revenue", "consolidated revenue"],
-            min_val=1_000_000, company=company),
-        "net_income": find_metric_in_text(text,
-            ["profit after tax", "PAT", "net income", "net profit"],
-            min_val=100_000, company=company),
-        "operating_income": find_metric_in_text(text,
-            ["operating income", "EBIT", "income from operations"],
-            min_val=100_000, company=company),
-        "cash": find_metric_in_text(text,
-            ["cash and cash equivalents", "cash and bank"],
-            min_val=100_000, company=company),
-        "total_assets": find_metric_in_text(text,
-            ["total assets"],
-            min_val=1_000_000, company=company),
+    metrics = _extract_money_metrics(text, IT_MONEY_SPEC, company)
+    metrics.update({
         "ebit_margin": find_ratio_in_text(text,
-            ["ebit margin", "operating margin"]),
+            [("ebit margin", 3), ("operating margin", 3)]),
         "attrition": find_ratio_in_text(text,
-            ["attrition rate", "attrition"]),
-    }
+            [("attrition rate", 3), ("attrition", 1)]),
+    })
+    return metrics
+
+
+PHARMA_MONEY_SPEC = {
+    "revenue": {
+        "keywords": ["revenue from operations", "net sales", "total revenue", "consolidated revenue"],
+        "min_val": 1_000_000},
+    "net_income": {
+        "keywords": ["profit after tax", "PAT", "net profit"],
+        "min_val": 100_000},
+    "r_and_d": {
+        "keywords": ["research and development", "R&D expenditure", "r&d expenses"],
+        "min_val": 100_000},
+    "ebitda": {
+        "keywords": ["EBITDA"],
+        "min_val": 100_000},
+    "total_assets": {
+        "keywords": ["total assets"],
+        "min_val": 1_000_000},
+}
 
 
 def extract_pharma(text: str, company: str | None = None) -> dict:
-    return {
-        "revenue": find_metric_in_text(text,
-            ["revenue from operations", "net sales", "total revenue", "consolidated revenue"],
-            min_val=1_000_000, company=company),
-        "net_income": find_metric_in_text(text,
-            ["profit after tax", "PAT", "net profit"],
-            min_val=100_000, company=company),
-        "r_and_d": find_metric_in_text(text,
-            ["research and development", "R&D expenditure", "r&d expenses"],
-            min_val=100_000, company=company),
-        "ebitda": find_metric_in_text(text,
-            ["EBITDA"],
-            min_val=100_000, company=company),
+    metrics = _extract_money_metrics(text, PHARMA_MONEY_SPEC, company)
+    metrics.update({
         "ebitda_margin": find_ratio_in_text(text,
             ["ebitda margin"]),
-        "total_assets": find_metric_in_text(text,
-            ["total assets"],
-            min_val=1_000_000, company=company),
-    }
+    })
+    return metrics
+
+
+ENERGY_MONEY_SPEC = {
+    "revenue": {
+        "keywords": ["revenue from operations", "total revenue", "turnover", "consolidated revenue"],
+        "min_val": 1_000_000},
+    "net_income": {
+        "keywords": ["profit after tax", "PAT", "net profit"],
+        "min_val": 100_000},
+    "ebitda": {
+        "keywords": ["EBITDA"],
+        "min_val": 100_000},
+    "total_assets": {
+        "keywords": ["total assets"],
+        "min_val": 1_000_000},
+    "capex": {
+        "keywords": ["capital expenditure", "capex"],
+        "min_val": 100_000},
+    "debt": {
+        "keywords": ["total debt", "borrowings", "long-term debt"],
+        "min_val": 100_000},
+}
 
 
 def extract_energy(text: str, company: str | None = None) -> dict:
-    return {
-        "revenue": find_metric_in_text(text,
-            ["revenue from operations", "total revenue", "turnover", "consolidated revenue"],
-            min_val=1_000_000, company=company),
-        "net_income": find_metric_in_text(text,
-            ["profit after tax", "PAT", "net profit"],
-            min_val=100_000, company=company),
-        "ebitda": find_metric_in_text(text,
-            ["EBITDA"],
-            min_val=100_000, company=company),
-        "total_assets": find_metric_in_text(text,
-            ["total assets"],
-            min_val=1_000_000, company=company),
-        "capex": find_metric_in_text(text,
-            ["capital expenditure", "capex"],
-            min_val=100_000, company=company),
-        "debt": find_metric_in_text(text,
-            ["total debt", "borrowings", "long-term debt"],
-            min_val=100_000, company=company),
-    }
+    return _extract_money_metrics(text, ENERGY_MONEY_SPEC, company)
+
+
+MANUFACTURING_MONEY_SPEC = {
+    "revenue": {
+        "keywords": ["net sales", "revenue from operations", "turnover"],
+        "min_val": 1_000_000},
+    "net_income": {
+        "keywords": ["profit after tax", "PAT", "net profit"],
+        "min_val": 100_000},
+    "ebitda": {
+        "keywords": ["EBITDA"],
+        "min_val": 100_000},
+    "total_assets": {
+        "keywords": ["total assets"],
+        "min_val": 1_000_000},
+    "debt": {
+        "keywords": ["total debt", "borrowings"],
+        "min_val": 100_000},
+}
 
 
 def extract_manufacturing(text: str, company: str | None = None) -> dict:
-    return {
-        "revenue": find_metric_in_text(text,
-            ["net sales", "revenue from operations", "turnover"],
-            min_val=1_000_000, company=company),
-        "net_income": find_metric_in_text(text,
-            ["profit after tax", "PAT", "net profit"],
-            min_val=100_000, company=company),
-        "ebitda": find_metric_in_text(text,
-            ["EBITDA"],
-            min_val=100_000, company=company),
+    metrics = _extract_money_metrics(text, MANUFACTURING_MONEY_SPEC, company)
+    metrics.update({
         "ebitda_margin": find_ratio_in_text(text,
             ["ebitda margin"]),
-        "total_assets": find_metric_in_text(text,
-            ["total assets"],
-            min_val=1_000_000, company=company),
-        "debt": find_metric_in_text(text,
-            ["total debt", "borrowings"],
-            min_val=100_000, company=company),
         "de_ratio": find_ratio_in_text(text,
             ["debt to equity", "d/e ratio"]),
-    }
+    })
+    return metrics
+
+
+GENERAL_MONEY_SPEC = {
+    "revenue": {
+        "keywords": ["total revenue", "net revenue", "revenue from operations",
+                     "net sales", "total net sales", "consolidated revenue"],
+        "min_val": 1_000_000},
+    "net_income": {
+        "keywords": ["net income", "profit after tax", "PAT", "net profit"],
+        "min_val": 100_000},
+    "gross_profit": {
+        "keywords": ["gross profit"],
+        "min_val": 100_000},
+    "operating_income": {
+        "keywords": ["operating income", "income from operations"],
+        "min_val": 100_000},
+    "total_assets": {
+        "keywords": ["total assets"],
+        "min_val": 1_000_000},
+    "cash": {
+        "keywords": ["cash and cash equivalents"],
+        "min_val": 100_000},
+}
 
 
 def extract_general(text: str, company: str | None = None) -> dict:
-    return {
-        "revenue": find_metric_in_text(text,
-            ["total revenue", "net revenue", "revenue from operations",
-             "net sales", "total net sales", "consolidated revenue"],
-            min_val=1_000_000, company=company),
-        "net_income": find_metric_in_text(text,
-            ["net income", "profit after tax", "PAT", "net profit"],
-            min_val=100_000, company=company),
-        "gross_profit": find_metric_in_text(text,
-            ["gross profit"],
-            min_val=100_000, company=company),
-        "operating_income": find_metric_in_text(text,
-            ["operating income", "income from operations"],
-            min_val=100_000, company=company),
-        "total_assets": find_metric_in_text(text,
-            ["total assets"],
-            min_val=1_000_000, company=company),
-        "cash": find_metric_in_text(text,
-            ["cash and cash equivalents"],
-            min_val=100_000, company=company),
+    metrics = _extract_money_metrics(text, GENERAL_MONEY_SPEC, company)
+    metrics.update({
         "eps": find_ratio_in_text(text,
             ["earnings per share", "diluted eps", "basic eps"]),
-    }
+    })
+    return metrics
+
+
+# ── cross-metric consistency validation ──────────────────────
+# Extraction picks each metric independently; an accountant reads the
+# statement as a WHOLE. These rules encode the arithmetic relationships
+# a bank's headline numbers must satisfy — when one is violated, the
+# offending metric's own alternatives usually contain the true figure
+# (confirmed on a real filing: the correct PAT sat in alternatives with
+# context "NET PROFIT" while a subsidiary's PAT had won the top slot).
+# Rule-based and auditable on purpose: numbers never come from the LLM,
+# and neither do corrections.
+
+def _metric_value(m):
+    if isinstance(m, dict):
+        return m.get("value")
+    if isinstance(m, (int, float)):
+        return float(m)
+    return None
+
+
+def _bank_violations(vals: dict) -> list:
+    """vals: {metric_name: float|None}. Returns a list of
+    (rule_name, ordered_suspect_metrics) — first suspect is the metric
+    most likely to be the wrong one for that rule."""
+    out = []
+    ti, nii = vals.get("total_income"), vals.get("net_interest_income")
+    pat, dep = vals.get("profit_after_tax"), vals.get("deposits")
+
+    # NII is a component of total income — can never exceed it. When
+    # violated, total_income is the usual culprit (its label collides
+    # with neighbouring narrative figures more often than NII's does).
+    if ti is not None and nii is not None and ti < nii:
+        out.append(("total_income >= net_interest_income",
+                    ["total_income", "net_interest_income"]))
+
+    if pat is not None and ti is not None and pat >= ti:
+        out.append(("profit_after_tax < total_income",
+                    ["profit_after_tax", "total_income"]))
+
+    # PAT for any real bank sits in a sane band relative to deposits
+    # (HDFC FY25: 67,347/27,14,715 Cr ≈ 2.5%). A subsidiary's PAT
+    # misattributed to the parent (real case: ₹1,125 Cr ≈ 0.04%) falls
+    # far outside it.
+    if pat is not None and dep:
+        ratio = pat / dep
+        if not (0.001 <= ratio <= 0.10):
+            out.append(("profit_after_tax within [0.1%, 10%] of deposits",
+                        ["profit_after_tax"]))
+
+    return out
+
+
+def validate_bank_consistency(metrics: dict) -> dict:
+    """Check bank metrics against cross-metric rules; when a rule fails,
+    try promoting an alternative candidate of the suspect metric that
+    makes ALL rules pass. Promotions are capped at 'medium' confidence
+    and flagged needs_clarification — the fix is surfaced, not hidden.
+    Metrics that stay inconsistent are demoted + flagged instead."""
+    watched = ["total_income", "net_interest_income",
+               "profit_after_tax", "deposits"]
+
+    def current_vals():
+        return {n: _metric_value(metrics.get(n)) for n in watched}
+
+    for _pass in range(3):
+        violations = _bank_violations(current_vals())
+        if not violations:
+            return metrics
+
+        fixed_something = False
+        for rule_name, suspects in violations:
+            for name in suspects:
+                metric = metrics.get(name)
+                if not isinstance(metric, dict):
+                    continue
+                for alt in metric.get("alternatives", []):
+                    alt_val = alt.get("value")
+                    if alt_val is None or alt_val == metric.get("value"):
+                        continue
+                    trial = current_vals()
+                    trial[name] = alt_val
+                    # An alternative qualifies if it fixes THIS rule
+                    # without introducing any new violation. Requiring it
+                    # to fix everything at once fails when several
+                    # metrics are wrong simultaneously (real HDFC FY25:
+                    # total_income AND profit_after_tax both held wrong
+                    # values — no single swap could satisfy all rules,
+                    # so nothing got promoted). One fix per pass, then
+                    # re-evaluate; the outer loop converges.
+                    before = {r for r, _ in violations}
+                    after = {r for r, _ in _bank_violations(trial)}
+                    if rule_name in after or not after.issubset(before):
+                        continue
+                    # promote: this alternative satisfies every rule
+                    demoted_top = {
+                        "value": metric.get("value"),
+                        "context": "demoted by consistency validator "
+                                   f"(failed: {rule_name})",
+                        "confidence": "low",
+                        "source": "validator",
+                        "currency": metric.get("currency"),
+                        "char_pos": metric.get("char_pos"),
+                    }
+                    metric["value"] = alt_val
+                    metric["currency"] = alt.get("currency", metric.get("currency"))
+                    metric["char_pos"] = alt.get("char_pos", metric.get("char_pos"))
+                    rank = {"high": 0, "medium": 1, "low": 2}
+                    alt_conf = alt.get("confidence", "low")
+                    metric["confidence"] = (
+                        "medium" if rank.get(alt_conf, 2) <= 1 else "low"
+                    )
+                    metric["needs_clarification"] = True
+                    alt_ctx = " ".join(str(alt.get("context", "")).split())[:60]
+                    metric["validator_note"] = (
+                        f"promoted alternative (context: "
+                        f"'{alt_ctx}') to satisfy: {rule_name}"
+                    )
+                    metric["alternatives"] = (
+                        [demoted_top]
+                        + [a for a in metric.get("alternatives", []) if a is not alt]
+                    )[:5]
+                    fixed_something = True
+                    break
+                if fixed_something:
+                    break
+            if fixed_something:
+                break  # re-evaluate all rules from scratch after each fix
+
+        if not fixed_something:
+            # no alternative resolves the remaining violations — demote
+            # and flag every implicated metric rather than pick a side
+            for rule_name, suspects in violations:
+                for name in suspects:
+                    metric = metrics.get(name)
+                    if isinstance(metric, dict):
+                        metric["confidence"] = demote_confidence(
+                            metric.get("confidence", "medium"))
+                        metric["needs_clarification"] = True
+                        metric.setdefault(
+                            "validator_note",
+                            f"unresolved cross-metric inconsistency: {rule_name}")
+            return metrics
+
+    return metrics
 
 
 # ── main entry point ──────────────────────────────────────────
@@ -839,7 +1099,10 @@ def extract_metrics(text: str, company: str | None = None) -> dict:
     # filter out metrics where nothing was found at all (None);
     # metrics that WERE found but are low-confidence/ambiguous are
     # kept as-is (full dict shape) so the API layer can decide what to do
-    return {k: v for k, v in raw.items() if v is not None}
+    metrics = {k: v for k, v in raw.items() if v is not None}
+    if sector == "BANK":
+        metrics = validate_bank_consistency(metrics)
+    return metrics
 
 
 if __name__ == "__main__":

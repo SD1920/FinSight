@@ -8,8 +8,10 @@ export type Recommendation = 'BUY' | 'HOLD' | 'AVOID' | 'SKIP';
 export interface MetricObject {
   value: number | string | null;
   confidence: Confidence;
-  alternatives?: (number | string)[];
+  currency?: string | null;
+  alternatives?: unknown[];
   needs_clarification?: boolean;
+  validator_note?: string;
 }
 
 // A metric field may be a rich object OR a plain number (for ratios etc.)
@@ -97,6 +99,13 @@ export interface Verification {
   note: string;
 }
 
+export interface TokenStats {
+  prompt_tokens: number;
+  baseline_tokens: number;
+  saved_pct: number | null;
+  note: string;
+}
+
 export interface QueryResponse {
   answer: string;
   latency?: number;
@@ -104,6 +113,7 @@ export interface QueryResponse {
   source?: 'direct_lookup';
   citations?: Citation[];
   verification?: Verification;
+  token_stats?: TokenStats;
   confidence?: Confidence;
   sources?: string[];
   flagged_values?: Record<string, { value: string | number; confidence: Confidence }>;
@@ -125,6 +135,42 @@ export interface CompareResponse {
   comparison: Record<string, Record<string, MetricValue>>;
   companies: CompareEntry[];
   error?: string;
+}
+
+// ─── Graph ────────────────────────────────────────────────────────────────────
+
+export interface GraphNode {
+  id: string;
+  type: 'company' | 'filing' | 'entity';
+  label?: string; // spaCy label for entities: ORG / PERSON / GPE / ...
+  text?: string;  // original mention text for entities
+  company?: string;
+  year?: string | number;
+  sector?: string;
+  degree?: number;
+}
+
+export interface GraphEdge {
+  from: string;
+  to: string;
+  rel?: string;
+}
+
+export interface TypedRelation {
+  from: string;
+  to: string;
+  relation: string;
+  source?: string | null;
+  confidence?: string | null;
+}
+
+export interface GraphResponse {
+  company: string;
+  found: boolean;
+  node_count?: number;
+  nodes?: GraphNode[];
+  structural_edges?: GraphEdge[];
+  typed_relations?: TypedRelation[];
 }
 
 // ─── Companies ────────────────────────────────────────────────────────────────

@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect } from 'react';
 import { Send, ShieldCheck, ShieldAlert, Zap, FileText } from 'lucide-react';
 import { queryFiling } from '../api/client';
-import type { QueryResponse, Confidence, Verification, Citation } from '../types/api';
+import type { QueryResponse, Confidence, Verification, Citation, TokenStats } from '../types/api';
 import { ConfidenceBadge } from '../components/ui/ConfidenceBadge';
 import { Alert } from '../components/ui/Alert';
 
@@ -22,6 +22,18 @@ function VerificationBadge({ verification }: { verification: Verification }) {
       <ShieldAlert size={12} /> {verification.unverified.length} unverified number
       {verification.unverified.length > 1 ? 's' : ''}:{' '}
       {verification.unverified.map((u) => u.raw).join(', ')}
+    </span>
+  );
+}
+
+function TokenBadge({ stats }: { stats: TokenStats }) {
+  if (stats.saved_pct === null || stats.saved_pct === undefined) return null;
+  return (
+    <span
+      className="confidence-badge confidence-badge--high confidence-badge--sm"
+      title={`~${stats.prompt_tokens.toLocaleString()} vs ~${stats.baseline_tokens.toLocaleString()} prompt tokens (${stats.note})`}
+    >
+      <Zap size={12} /> ~{stats.saved_pct}% fewer tokens
     </span>
   );
 }
@@ -202,6 +214,9 @@ export function AskPage() {
                     >
                       <Zap size={12} /> direct lookup, 0 LLM tokens
                     </span>
+                  )}
+                  {msg.response.source !== 'direct_lookup' && msg.response.token_stats && (
+                    <TokenBadge stats={msg.response.token_stats} />
                   )}
                   {msg.response.verification && (
                     <VerificationBadge verification={msg.response.verification} />

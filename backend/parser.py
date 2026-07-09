@@ -76,6 +76,8 @@ def char_pos_to_page(char_pos: int, offsets: list) -> int | None:
 
 
 def extract_entities(text: str) -> list:
+    from backend.entity_resolver import is_quality_entity_name
+
     parser_nlp = get_parser_nlp()
     if parser_nlp is None:
         print("WARNING: spaCy model 'en_core_web_sm' not installed; extracted entities will be empty.")
@@ -86,10 +88,16 @@ def extract_entities(text: str) -> list:
     seen = set()
     for ent in doc.ents:
         if ent.label_ in {"ORG", "GPE", "MONEY", "DATE", "PRODUCT", "PERSON"}:
-            key = (ent.text.strip(), ent.label_)
+            mention = ent.text.strip()
+            # junk-fragment filter (see entity_resolver docstring) — only
+            # name-like labels; MONEY/DATE are numeric by nature
+            if ent.label_ in {"ORG", "GPE", "PRODUCT", "PERSON"} and \
+                    not is_quality_entity_name(mention, ent.label_):
+                continue
+            key = (mention.lower(), ent.label_)  # case-insensitive dedupe
             if key not in seen:
                 seen.add(key)
-                entities.append({"text": ent.text.strip(), "label": ent.label_})
+                entities.append({"text": mention, "label": ent.label_})
     return entities
 
 

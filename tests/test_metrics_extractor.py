@@ -117,3 +117,128 @@ def test_demote_confidence_ladder():
     assert demote_confidence("high") == "medium"
     assert demote_confidence("medium") == "low"
     assert demote_confidence("low") == "low"
+
+
+# ── round-3 fixes: weighted ratios, hedge guard, label collision,
+#    cross-metric consistency (real HDFC FY25 failure patterns) ──
+
+from backend.metrics_extractor import (
+    find_ratio_in_text,
+    validate_bank_consistency,
+)
+
+CASA_HEDGE_TEXT = """
+Customers opening CASA accounts. Over 50 per cent are opting for
+additional product offerings, strengthening long-term relationships.
+More customers than ever choose CASA accounts. Over 50 per cent again.
+CASA Deposits accounted for 34.8 per cent of Total Deposits.
+"""
+
+
+def test_casa_weighted_keywords_beat_hedged_narrative():
+    val = find_ratio_in_text(CASA_HEDGE_TEXT, [
+        ("casa ratio", 3),
+        ("casa deposits accounted for", 3),
+        ("casa deposits", 2),
+        ("casa", 1),
+    ])
+    assert val == 34.8
+
+
+def test_hedged_percentage_is_skipped():
+    # "over"/"more than" before a % means it's a behavioural stat,
+    # not the metric's stated value
+    text = "CASA accounts. Over 50 per cent are opting for offers."
+    assert find_ratio_in_text(text, [("casa", 1)]) is None
+
+
+LABEL_COLLISION_TEXT = """
+Total Income grew steadily. Net Profit increased by 10.7 per cent
+to ₹ 67,347.4 crore during the year under review for the consolidated entity.
+Total Income for the year stood at ₹ 3,46,149 crore, for the year ended
+consolidated basis as reported.
+"""
+
+
+def test_label_collision_guard_prefers_own_label():
+    m = find_metric_in_text(
+        LABEL_COLLISION_TEXT,
+        ["total income", "net revenue", "total revenue"],
+        min_val=1_000_000,
+        competing_keywords=["net profit", "profit after tax",
+                            "net interest income"],
+    )
+    assert m["value"] == 3_46_149 * 10_000_000
+
+
+def test_validator_promotes_consistent_alternative():
+    # mimics real HDFC FY25: subsidiary PAT (1,125 Cr) won top slot,
+    # true PAT (67,347.4 Cr) sat in alternatives
+    metrics = {
+        "total_income": {
+            "value": 3_46_149 * 1e7, "confidence": "high",
+            "currency": "INR", "alternatives": [],
+            "needs_clarification": False,
+        },
+        "net_interest_income": {
+            "value": 1_22_670 * 1e7, "confidence": "high",
+            "currency": "INR", "alternatives": [],
+            "needs_clarification": False,
+        },
+        "deposits": {
+            "value": 27_14_715 * 1e7, "confidence": "high",
+            "currency": "INR", "alternatives": [],
+            "needs_clarification": False,
+        },
+        "profit_after_tax": {
+            "value": 1_125 * 1e7, "confidence": "medium",
+            "currency": "INR",
+            "alternatives": [
+                {"value": 67_347.4 * 1e7, "context": "NET PROFIT",
+                 "confidence": "medium", "source": "regex",
+                 "currency": "INR", "char_pos": 100},
+            ],
+            "needs_clarification": False,
+        },
+    }
+    out = validate_bank_consistency(metrics)
+    pat = out["profit_after_tax"]
+    assert pat["value"] == 67_347.4 * 1e7
+    assert pat["needs_clarification"] is True
+    assert "validator_note" in pat
+    # the wrong value is preserved as a demoted alternative, not erased
+    assert any(a.get("source") == "validator" for a in pat["alternatives"])
+
+
+def test_validator_flags_unresolvable_inconsistency():
+    metrics = {
+        "total_income": {"value": 100 * 1e7, "confidence": "high",
+                         "currency": "INR", "alternatives": [],
+                         "needs_clarification": False},
+        "net_interest_income": {"value": 500 * 1e7, "confidence": "high",
+                                "currency": "INR", "alternatives": [],
+                                "needs_clarification": False},
+    }
+    out = validate_bank_consistency(metrics)
+    assert out["total_income"]["needs_clarification"] is True
+    assert out["total_income"]["confidence"] in ("medium", "low")
+
+
+def test_validator_no_op_when_consistent():
+    metrics = {
+        "total_income": {"value": 4_00_000 * 1e7, "confidence": "high",
+                         "currency": "INR", "alternatives": [],
+                         "needs_clarification": False},
+        "net_interest_income": {"value": 1_20_000 * 1e7, "confidence": "high",
+                                "currency": "INR", "alternatives": [],
+                                "needs_clarification": False},
+        "profit_after_tax": {"value": 65_000 * 1e7, "confidence": "high",
+                             "currency": "INR", "alternatives": [],
+                             "needs_clarification": False},
+        "deposits": {"value": 27_00_000 * 1e7, "confidence": "high",
+                     "currency": "INR", "alternatives": [],
+                     "needs_clarification": False},
+    }
+    out = validate_bank_consistency(metrics)
+    assert out["profit_after_tax"]["confidence"] == "high"
+    assert out["profit_after_tax"]["needs_clarification"] is False

@@ -64,7 +64,7 @@ def grade_metric(extracted, truth_value) -> str:
 
 def build_query_context(fg: FinancialGraph, company: str, question: str, top_k: int) -> str:
     """Mirror main.py's /query context construction."""
-    from backend.entity_resolver import format_money
+    from backend.entity_resolver import format_metric_value
 
     chunks = fg.get_relevant_chunks(question, company, top_k=top_k)
     lines = []
@@ -73,8 +73,7 @@ def build_query_context(fg: FinancialGraph, company: str, question: str, top_k: 
             value, _ = get_value(raw)
             if value is None:
                 continue
-            currency = raw.get("currency", "USD") if isinstance(raw, dict) else "USD"
-            lines.append(f"{company} {year} {key}: {format_money(value, currency)}")
+            lines.append(f"{company} {year} {key}: {format_metric_value(key, raw)}")
     metrics_context = ("Key Metrics:\n" + "\n".join(lines) + "\n\n") if lines else ""
     return metrics_context + "\n\n".join(c["text"] for c in chunks)
 
@@ -100,6 +99,7 @@ def main():
 
     grades = []          # (company, metric, grade)
     token_rows = []      # (question, finsight_tokens, baseline_tokens)
+    retrieval_rows = []  # (question, hit)
     direct_hits = 0
     direct_total = 0
 
@@ -124,10 +124,21 @@ def main():
                 direct_hits += 1
 
         # ── token efficiency on open questions ──
+        # top_k=5 mirrors production /query (hybrid retrieval)
         for q in filing.get("open_questions", []):
-            fs = tokens(build_query_context(fg, company, q, top_k=3))
+            fs = tokens(build_query_context(fg, company, q, top_k=5))
             base = tokens(build_baseline_context(fg, company, q))
             token_rows.append((q, fs, base))
+
+        # ── retrieval quality (does the needed fact reach the context?) ──
+        # Scored on retrieved CHUNKS, not LLM output — measures the
+        # retriever, nothing else. These questions are the documented
+        # dense-only misses (branch count, Parivartan, 97% digital).
+        for rq in filing.get("retrieval_questions", []):
+            chunks = fg.get_relevant_chunks(rq["question"], company, top_k=5)
+            blob = " ".join(c["text"] or "" for c in chunks).lower()
+            hit = any(e.lower() in blob for e in rq["expect_any"])
+            retrieval_rows.append((rq["question"], hit))
 
     # ── report ──
     print("\n=== Extraction accuracy (vs hand-labeled filing values) ===")
@@ -152,6 +163,14 @@ def main():
         print(f"\n  avg prompt tokens      : {fs_total//len(token_rows)} vs {base_total//len(token_rows)}")
         print(f"  token reduction        : {reduction:.1f}% (len/4 approximation)")
 
+    if retrieval_rows:
+        print("\n=== Retrieval quality (expected fact present in top-5 chunks) ===")
+        r_hits = 0
+        for q, hit in retrieval_rows:
+            r_hits += hit
+            print(f"  {'HIT ' if hit else 'MISS'}  {q[:64]}")
+        print(f"\n  retrieval hit rate     : {r_hits}/{len(retrieval_rows)}")
+
     if direct_total:
         print(f"\n=== Zero-token direct lookup ===")
         print(f"  {direct_hits}/{direct_total} metric questions answered with 0 LLM tokens")
@@ -159,6 +178,10 @@ def main():
     results = {
         "extraction": {"top_correct": top, "in_alternatives": in_alt, "total": total},
         "token_reduction_pct": round(reduction, 1) if token_rows else None,
+        "retrieval": {
+            "hits": sum(h for _, h in retrieval_rows),
+            "total": len(retrieval_rows),
+        } if retrieval_rows else None,
         "direct_lookup": {"hits": direct_hits, "total": direct_total},
     }
     out = ROOT / "eval" / "results.json"

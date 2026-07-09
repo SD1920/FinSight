@@ -8,6 +8,7 @@ import type {
   CompareRequest,
   CompareResponse,
   CompaniesResponse,
+  GraphResponse,
 } from '../types/api';
 
 // Dev: '/api' is proxied to the backend by Vite (vite.config.ts).
@@ -116,4 +117,10 @@ export async function compareFilers(payload: CompareRequest): Promise<CompareRes
 
 export async function getCompanies(): Promise<CompaniesResponse> {
   return request<CompaniesResponse>('/companies');
+}
+
+// ─── Graph ────────────────────────────────────────────────────────────────────
+
+export async function getGraph(company: string): Promise<GraphResponse> {
+  return request<GraphResponse>(`/graph/${encodeURIComponent(company)}`);
 }

@@ -21,7 +21,7 @@ from backend.red_flags import (
     DEFAULT_SEVERITY,
 )
 from backend.recommendations import evaluate_recommendation
-from backend.entity_resolver import format_money
+from backend.entity_resolver import format_money, format_metric_value
 from backend.verifier import verify_answer
 
 app = FastAPI(title="FinSight API")
@@ -70,32 +70,31 @@ class CompareRequest(BaseModel):
     question: str | None = None
 
 
-# Ratio metrics from find_ratio_in_text are percentages (or multiples),
-# not money — running them through format_money would render
-# gross_npa_pct 1.33 as "$1.33". Money metrics are dicts carrying their
-# own currency tag; everything else falls back to a bare number.
-PERCENT_METRIC_KEYS = {"casa_ratio", "capital_adequacy", "attrition"}
-BARE_NUMBER_METRIC_KEYS = {"de_ratio", "eps"}
-
-
-def format_metric_value(key: str, raw) -> str:
-    value, _ = get_value(raw)
-    if value is None:
-        return "N/A"
-    if key.endswith("_pct") or key in PERCENT_METRIC_KEYS:
-        return f"{value}%"
-    if key in BARE_NUMBER_METRIC_KEYS:
-        return f"{value}"
-    currency = raw.get("currency", "USD") if isinstance(raw, dict) else "USD"
-    return format_money(value, currency)
-
-
 def try_direct_metric_answer(
     question: str,
     company: str,
     metrics_by_year: dict
 ):
     q_lower = question.lower()
+
+    # Only short-circuit genuinely simple lookups. Analytical questions
+    # ("Compare FY2025 and FY2024 for deposits, advances, PAT...",
+    # "Calculate the difference between deposits and advances") contain a
+    # metric name + a year too — they used to get hijacked into a single-
+    # metric answer. Three gates, cheapest first: analytical intent
+    # words, length, and (below) exactly-one-metric-matched.
+    q_words = q_lower.replace("?", " ").replace(",", " ").split()
+    ANALYTICAL_MARKERS = {
+        "why", "how", "explain", "compare", "calculate", "difference",
+        "versus", "vs", "growth", "grew", "change", "trend",
+        "summarize", "summarise", "list",
+    }
+    if ANALYTICAL_MARKERS.intersection(q_words):
+        return None
+    if len(q_words) > 12:
+        return None
+
+    found = []  # (year_str, key, raw)
 
     for raw_year, metrics in metrics_by_year.items():
         year_str = str(raw_year).strip()
@@ -114,25 +113,27 @@ def try_direct_metric_answer(
             metric_words = key.replace("_", " ").lower().split()
 
             if all(w in q_lower for w in metric_words):
-                value, confidence = get_value(raw)
+                value, _ = get_value(raw)
+                if value is not None:
+                    found.append((year_str, key, raw))
 
-                if value is None:
-                    continue
+    if len(found) != 1:
+        return None
 
-                label = key.replace("_", " ")
+    year_str, key, raw = found[0]
+    _, confidence = get_value(raw)
+    label = key.replace("_", " ")
 
-                formatted = format_metric_value(key, raw)
-                answer = f"{company} {year_str} {label}: {formatted}"
+    formatted = format_metric_value(key, raw)
+    answer = f"{company} {year_str} {label}: {formatted}"
 
-                if confidence in ("low", "medium"):
-                    answer += (
-                        f" (confidence: {confidence} — "
-                        f"verify before relying on this figure)"
-                    )
+    if confidence in ("low", "medium"):
+        answer += (
+            f" (confidence: {confidence} — "
+            f"verify before relying on this figure)"
+        )
 
-                return answer
-
-    return None
+    return answer
 
 
 @app.get("/health")
@@ -201,6 +202,27 @@ async def upload_document(
     }
 
 
+def _token_stats(prompt_chars: int, question: str, company: str | None) -> dict:
+    """Per-answer token accounting shown as a badge in the UI. Same
+    methodology as eval/run_eval.py so the badge and the published eval
+    number agree: tokens ≈ len/4, baseline = naive top-20-chunk RAG."""
+    baseline_chunks = fg.get_relevant_chunks(question, company, top_k=20)
+    baseline_tokens = len(
+        "\n\n".join(c["text"] or "" for c in baseline_chunks)
+    ) // 4
+    prompt_tokens = prompt_chars // 4
+    saved_pct = (
+        round(100 * (1 - prompt_tokens / baseline_tokens), 1)
+        if baseline_tokens > 0 else None
+    )
+    return {
+        "prompt_tokens": prompt_tokens,
+        "baseline_tokens": baseline_tokens,
+        "saved_pct": saved_pct,
+        "note": "len/4 estimate vs naive top-20 RAG",
+    }
+
+
 @app.post("/query")
 def query(req: QueryRequest):
     t0 = time.time()
@@ -219,7 +241,8 @@ def query(req: QueryRequest):
                 "answer": direct,
                 "latency": round(time.time() - t0, 2),
                 "chunks_used": 0,
-                "source": "direct_lookup"
+                "source": "direct_lookup",
+                "token_stats": _token_stats(0, req.question, req.company)
             }
 
     chunks = fg.get_relevant_chunks(
@@ -298,12 +321,16 @@ def query(req: QueryRequest):
         for c in chunks
     ]
 
+    # +300 chars ≈ the ask() prompt template around context + question
+    prompt_chars = len(context) + len(req.question) + 300
+
     return {
         "answer": answer,
         "latency": round(time.time() - t0, 2),
         "chunks_used": len(chunks),
         "citations": citations,
-        "verification": verification
+        "verification": verification,
+        "token_stats": _token_stats(prompt_chars, req.question, req.company)
     }
 
 
@@ -321,18 +348,6 @@ def get_report(company: str, year: str):
 
     year_metrics = metrics[year]
 
-    # llm.py's generate_report() formats metrics assuming bare floats
-    # (its internal fmt() does `if val >= 1_000_000_000`, which raises
-    # TypeError on a dict). Most metrics here are dict-shaped
-    # ({value, confidence, alternatives, ...}) from find_metric_in_text;
-    # ratios from find_ratio_in_text are still bare floats. Flatten to
-    # bare values before calling generate_report — same pattern /compare
-    # already uses for llm_compare(), applied here too.
-    flat_year_metrics = {
-        k: (v.get("value") if isinstance(v, dict) else v)
-        for k, v in year_metrics.items()
-    }
-
     chunks = fg.get_relevant_chunks(
         f"{company} financial performance {year}",
         company
@@ -340,10 +355,13 @@ def get_report(company: str, year: str):
 
     context = "\n\n".join(c["text"] for c in chunks)
 
+    # generate_report formats each metric itself via format_metric_value
+    # (currency-aware ₹/$, % for ratios) — raw dict/float shapes go
+    # straight through, no flattening
     report = generate_report(
         company,
         year,
-        flat_year_metrics,
+        year_metrics,
         context
     )
 
@@ -511,13 +529,11 @@ def compare(req: CompareRequest):
         req.metric
     )
 
-    flat_metric_data = {
+    # pre-format values (currency-aware, %-aware) so llm.py just prints
+    # strings instead of guessing units
+    formatted_metric_data = {
         company: {
-            year: (
-                value.get("value")
-                if isinstance(value, dict)
-                else value
-            )
+            year: format_metric_value(req.metric, value)
             for year, value in years.items()
         }
         for company, years in metric_data.items()
@@ -525,7 +541,7 @@ def compare(req: CompareRequest):
 
     analysis = llm_compare(
         req.companies,
-        flat_metric_data,
+        formatted_metric_data,
         req.question
     )
 
