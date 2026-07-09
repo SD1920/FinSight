@@ -41,6 +41,13 @@ OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "4096"))
 OLLAMA_TIMEOUT = int(os.getenv("OLLAMA_TIMEOUT", "300"))
 
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+# Groq free-tier quotas are PER MODEL: when the primary 70B model's
+# daily token budget 429s, one retry on the smaller model runs on its
+# own (much larger) free budget instead of failing the demo. This is
+# Groq→Groq — the "no silent fallback" privacy rule below is about
+# local→cloud egress, not about model choice within the cloud the user
+# already opted into. Set GROQ_FALLBACK_MODEL="" to disable.
+GROQ_FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL", "llama-3.1-8b-instant")
 
 
 class LLMUnavailable(Exception):
@@ -98,6 +105,31 @@ def _generate_ollama(prompt: str, max_tokens: int) -> str:
 _groq_client = None
 
 
+def _is_rate_limit(e: Exception) -> bool:
+    return getattr(e, "status_code", None) == 429 or "rate_limit" in str(e).lower()
+
+
+def _friendly_groq_reason(e: Exception) -> str:
+    """Human-readable failure reason. The raw Groq 429 body leaks org ids
+    and JSON at demo viewers — condense it to what a reader can act on."""
+    s = str(e)
+    if _is_rate_limit(e):
+        m = re.search(r"try again in ([0-9hms\.]+)", s)
+        eta = f" — refills in ~{m.group(1)}" if m else " — refills automatically"
+        return f"free Groq token quota exhausted for now{eta}"
+    return f"Groq call failed: {e.__class__.__name__}"
+
+
+def _call_groq(model: str, prompt: str, max_tokens: int) -> str:
+    r = _groq_client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": prompt}],
+        max_tokens=max_tokens,
+        temperature=0,
+    )
+    return r.choices[0].message.content.strip()
+
+
 def _generate_groq(prompt: str, max_tokens: int) -> str:
     global _groq_client
 
@@ -110,21 +142,35 @@ def _generate_groq(prompt: str, max_tokens: int) -> str:
         _groq_client = Groq(api_key=api_key)
 
     try:
-        r = _groq_client.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=max_tokens,
-            temperature=0,
-        )
-        return r.choices[0].message.content.strip()
+        return _call_groq(GROQ_MODEL, prompt, max_tokens)
     except Exception as e:
-        raise LLMUnavailable(f"Groq call failed: {e}")
+        # primary model out of daily quota → one shot on the fallback
+        # model's separate free budget, then give up honestly
+        if (
+            _is_rate_limit(e)
+            and GROQ_FALLBACK_MODEL
+            and GROQ_FALLBACK_MODEL != GROQ_MODEL
+        ):
+            try:
+                return _call_groq(GROQ_FALLBACK_MODEL, prompt, max_tokens)
+            except Exception as e2:
+                raise LLMUnavailable(_friendly_groq_reason(e2))
+        raise LLMUnavailable(_friendly_groq_reason(e))
 
 
 _BACKENDS = {
     "ollama": _generate_ollama,
     "groq": _generate_groq,
 }
+
+
+def is_unavailable_message(text) -> bool:
+    """True when a narration string is the Mode-C 'LLM unavailable'
+    explanation rather than a real answer. main.py uses this to skip the
+    numeric verifier and the token badge on such responses — running the
+    verifier on an error message flags the error's own numbers
+    ('1 unverified number: 97855' on a quota message, seen live)."""
+    return isinstance(text, str) and text.startswith("LLM narration is unavailable")
 
 
 def generate(prompt: str, max_tokens: int = 400) -> str:

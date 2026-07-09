@@ -110,7 +110,7 @@ export interface QueryResponse {
   answer: string;
   latency?: number;
   chunks_used?: number;
-  source?: 'direct_lookup';
+  source?: 'direct_lookup' | 'llm_unavailable';
   citations?: Citation[];
   verification?: Verification;
   token_stats?: TokenStats;

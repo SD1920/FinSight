@@ -1,4 +1,20 @@
-from backend.entity_resolver import resolve_entity, normalize_org_name, format_money
+from backend.entity_resolver import (
+    resolve_entity,
+    normalize_org_name,
+    format_money,
+    canonical_company_name,
+)
+
+
+def test_canonical_company_name_maps_aliases():
+    assert canonical_company_name("HDFC") == "HDFC Bank"
+    assert canonical_company_name("hdfc bank") == "HDFC Bank"
+    assert canonical_company_name("  ril ") == "Reliance Industries"
+
+
+def test_canonical_company_name_passthrough_unknown():
+    assert canonical_company_name("Digsfact Inc.") == "Digsfact Inc."
+    assert canonical_company_name("") == ""
 
 
 EXISTING = ["Apple", "HDFC Bank", "3M"]

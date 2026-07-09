@@ -39,6 +39,16 @@ KNOWN_ALIASES = {
 }
 
 
+def canonical_company_name(name: str) -> str:
+    """Map a user-typed company name to its canonical form via
+    KNOWN_ALIASES ("hdfc" / "HDFC" -> "HDFC Bank"), passthrough when
+    unknown. Applied at every API boundary that takes a company param so
+    an upload as "HDFC" and the seeded "HDFC Bank" land on ONE graph
+    node instead of two half-graphs (seen live on the demo)."""
+    n = (name or "").strip()
+    return KNOWN_ALIASES.get(n.lower(), n)
+
+
 # ── entity-quality filter ────────────────────────────────────
 # spaCy NER over messy PDF text produces junk fragments ("Un", "Csr",
 # "Healthcare") that become graph nodes and poison the relation view

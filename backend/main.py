@@ -21,7 +21,12 @@ from backend.red_flags import (
     DEFAULT_SEVERITY,
 )
 from backend.recommendations import evaluate_recommendation
-from backend.entity_resolver import format_money, format_metric_value
+from backend.entity_resolver import (
+    format_money,
+    format_metric_value,
+    canonical_company_name,
+)
+from backend.llm import is_unavailable_message
 from backend.verifier import verify_answer
 
 app = FastAPI(title="FinSight API")
@@ -150,6 +155,9 @@ async def upload_document(
     company: str = Form(...),
     year: str = Form(...)
 ):
+    # "HDFC" and "HDFC Bank" must not become two separate companies
+    company = canonical_company_name(company)
+
     file_path = UPLOADS_DIR / file.filename
 
     with open(file_path, "wb") as f:
@@ -228,6 +236,9 @@ def query(req: QueryRequest):
     t0 = time.time()
 
     if req.company:
+        req.company = canonical_company_name(req.company)
+
+    if req.company:
         all_metrics = fg.get_company_metrics(req.company)
 
         direct = try_direct_metric_answer(
@@ -302,6 +313,18 @@ def query(req: QueryRequest):
         context
     )
 
+    # Mode-C (LLM unavailable): the answer is an explanation, not a
+    # claim — running the verifier on it flags the error message's own
+    # numbers, and a token badge on a non-answer is noise. Return the
+    # honest message bare.
+    if is_unavailable_message(answer):
+        return {
+            "answer": answer,
+            "latency": round(time.time() - t0, 2),
+            "chunks_used": len(chunks),
+            "source": "llm_unavailable",
+        }
+
     # every number in the generated answer must be traceable to the
     # source material; unverified numbers are flagged, not hidden
     all_metrics_flat = {}
@@ -338,6 +361,7 @@ def query(req: QueryRequest):
 def get_report(company: str, year: str):
     t0 = time.time()
 
+    company = canonical_company_name(company)
     metrics = fg.get_company_metrics(company)
 
     if year not in metrics:
@@ -365,7 +389,13 @@ def get_report(company: str, year: str):
         context
     )
 
-    verification = verify_answer(report, context, year_metrics)
+    if is_unavailable_message(report):
+        verification = {
+            "all_verified": True, "checked": 0, "unverified": [],
+            "note": "LLM narration unavailable — nothing to verify.",
+        }
+    else:
+        verification = verify_answer(report, context, year_metrics)
 
     citations = [
         {
@@ -391,6 +421,7 @@ def get_report(company: str, year: str):
 
 @app.get("/red_flags/{company}/{year}")
 def get_red_flags(company: str, year: str):
+    company = canonical_company_name(company)
     sector = fg.get_filing_sector(
         company,
         year
@@ -440,6 +471,7 @@ def get_red_flags(company: str, year: str):
 
 @app.get("/recommendation/{company}/{year}")
 def get_recommendation(company: str, year: str):
+    company = canonical_company_name(company)
     sector = fg.get_filing_sector(
         company,
         year
@@ -464,6 +496,7 @@ def get_recommendation(company: str, year: str):
 
 @app.get("/metrics/{company}")
 def get_metrics(company: str):
+    company = canonical_company_name(company)
     metrics = fg.get_company_metrics(company)
 
     if not metrics:
@@ -487,8 +520,9 @@ def compare(req: CompareRequest):
         filings = []
         for e in req.entries:
             year = str(e.year)
-            metrics = fg.get_company_metrics(e.company).get(year, {})
-            filings.append((e.company, year, metrics))
+            name = canonical_company_name(e.company)
+            metrics = fg.get_company_metrics(name).get(year, {})
+            filings.append((name, year, metrics))
 
         metric_keys: list[str] = []
         for _, _, m in filings:
@@ -523,6 +557,8 @@ def compare(req: CompareRequest):
             status_code=422,
             detail="Provide either 'entries' or 'companies'."
         )
+
+    req.companies = [canonical_company_name(c) for c in req.companies]
 
     metric_data = fg.compare_companies(
         req.companies,
@@ -575,7 +611,7 @@ def list_companies():
 
 @app.get("/graph/{company}")
 def get_graph(company: str):
-    return fg.get_company_graph(company)
+    return fg.get_company_graph(canonical_company_name(company))
 
 
 # ── static frontend (single-container deploys) ───────────────
