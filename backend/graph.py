@@ -417,9 +417,14 @@ class FinancialGraph:
         graph subjects — "today"/"the year" were rendering as nodes),
         junk entity names are filtered via is_quality_entity_name (also
         applied at parse time — this second pass covers graphs persisted
-        before the filter existed), and entities are capped to the
+        before the filter existed), entities that ARE a company already
+        shown as a company node are dropped (the "HDFC Bank appears
+        twice — blue and purple" effect), and entities are capped to the
         `max_entities` highest-degree ones so the view stays readable."""
-        from backend.entity_resolver import is_quality_entity_name
+        from backend.entity_resolver import (
+            is_quality_entity_name,
+            canonical_company_name,
+        )
 
         if not self.G.has_node(company):
             return {"company": company, "found": False}
@@ -435,7 +440,7 @@ class FinancialGraph:
                 node_ids.update(self.G.neighbors(n))
 
         kept = set()
-        entity_candidates = []
+        entity_candidates = []  # (degree, node_id, display_name)
         for n in node_ids:
             data = self.G.nodes[n]
             ntype = data.get("type")
@@ -444,15 +449,25 @@ class FinancialGraph:
             if ntype == "entity":
                 if data.get("label") in ("DATE", "MONEY"):
                     continue
-                display = data.get("text") or str(n).replace("ORG_", "")
+                display = " ".join(
+                    (data.get("text") or str(n).replace("ORG_", "")).split()
+                )
                 if not is_quality_entity_name(display, data.get("label", "ORG")):
                     continue
-                entity_candidates.append((self.G.degree(n), n))
+                entity_candidates.append((self.G.degree(n), n, display))
                 continue
             if ntype == "company" and scope == "single" and n != company:
                 continue  # single scope: never show other companies
             kept.add(n)  # this company / filing nodes always kept
 
+        companies_in_view = {
+            n for n in kept if self.G.nodes[n].get("type") == "company"
+        }
+        entity_candidates = [
+            (deg, n) for deg, n, display in entity_candidates
+            if display not in companies_in_view
+            and canonical_company_name(display) not in companies_in_view
+        ]
         entity_candidates.sort(reverse=True)
         kept.update(n for _, n in entity_candidates[:max_entities])
         node_ids = kept
