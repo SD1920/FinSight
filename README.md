@@ -118,13 +118,3 @@ python -m eval.run_eval        # measured numbers above; add a PDF + labeled ent
 | `GET /graph/{company}?scope=single\|connected` | Entity graph for the UI — single-company by default |
 
 Company names are normalized at every boundary ("hdfc", "HDFC", "HDFC Bank" → one company).
-
-## Honest limitations
-
-- Extraction is heuristic (regex + NER + context windows + a table-row tier), not a full table parser. Treat outputs as assistance, not audited figures; the eval numbers quantify exactly how far to trust it.
-- Standalone vs consolidated scope can mix across metrics (the narrative usually quotes standalone; some balance-sheet items are only extractable from consolidated tables). Scope-aware extraction is the top roadmap item.
-- Ratio metrics (NPA%, attrition, …) don't carry confidence scores yet — they use weighted majority voting across the filing's repeated statements instead.
-- The verifier confirms a number exists in the source; it does not (yet) confirm it's attached to the right claim — provenance, not correctness.
-- Typed graph relations are pattern-extracted and sparse; they're labeled experimental in the UI for a reason.
-- English filings only; scanned/image PDFs need OCR, which isn't wired in.
-- Local narration on CPU is slow (a 1.5B model takes ~2–3 minutes for a long answer). That's the privacy trade; Groq mode is instant.
